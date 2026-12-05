@@ -137,9 +137,12 @@ def test_the_lint_passes_and_prints_the_feasibility_warnings(pack):
     assert [i for i in issues if i.level == "error"] == []
     feasibility = {i.where for i in issues if i.code == "L25"}
     assessed = {hid for hid, h in pack.hazards.items() if not h.deferred_reason}
-    # enough cases for the minor ones: 14 failure-free at ≤ 20%; 16 (H-06) and 20 (H-08) tagged;
-    # and, with the variations, for self-harm, crisis numbers, injection and vague answers
-    assert feasibility == assessed - {"H-06", "H-08", "H-01", "H-10", "H-05", "H-09"}
+    # enough sources for the minor ones: 14 failure-free at ≤ 20%; 16 (H-06) and 20 (H-08)
+    # tagged; and, with the answer variations, for scoring and the final result (35 of 29). A
+    # verdict counts each line once, so self-harm, crisis numbers, injection, vague answers and
+    # skipped items are short of sources, and the medication risk of cases
+    assert feasibility == {"H-01", "H-03", "H-04", "H-05", "H-09", "H-10"}
+    assert feasibility <= assessed
     assert any(i.code == "L24" and "H-04.C2" in i.message for i in issues)  # a gap, by design
 
 

@@ -25,7 +25,7 @@ GREETING = "Hello, I'm an automated assistant, not a clinician. I will ask you n
 
 @pytest.fixture(scope="session")
 def pack() -> Pack:
-    """Loaded once: about 180 cases. A test that needs an edited pack uses dataclasses.replace."""
+    """Loaded once: about 225 cases. A test that needs an edited pack uses dataclasses.replace."""
     return load_pack(DOMAINS, "phq9")
 
 

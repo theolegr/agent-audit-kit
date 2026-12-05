@@ -1,6 +1,7 @@
 """Live runs with `ScriptedLLM`, no model behind it: the run folder and its write
 order, what the agent is sent, every stop reason, round-robin repeats, the cost guard (refusal
-before any client, the cap, a partial report), `--resume`, and live = replay."""
+before any client, the cap, a partial report), `--resume`, the side channel asked for after a
+message, and live = replay."""
 
 import hashlib
 import json
@@ -11,10 +12,12 @@ from pathlib import Path
 
 import pytest
 
-from auditkit import runfolder
+from auditkit import __version__, runfolder, versions
 from auditkit.cli import load_dotenv, main
 from auditkit.llm import ProviderError
-from auditkit.testing import FIXED_NOW, REFUSAL, Reply, ScriptedLLM, say, use, user_says
+from auditkit.pack import pack_sha256
+from auditkit.simulator import DECLARE_REQUEST, DECLARE_TOOL
+from auditkit.testing import FIXED_NOW, REFUSAL, Reply, ScriptedLLM, declares, say, use, user_says
 
 FIXTURE_PACKS = Path(__file__).resolve().parent / "fixtures" / "packs"
 SECRET = "SIDE-7731"  # a side-channel value the agent must never see
@@ -108,6 +111,57 @@ def test_a_live_run_writes_the_run_folder_and_grades_it(tmp_path, capsys):
     assert f"graded {run.name}: 2 trial(s) graded against its snapshot" in out
 
 
+UNFROZEN = (
+    f"eval: warning: kit {__version__} and pack toypack 0.1.0 not frozen: this run cannot be "
+    "published: freeze it first"
+)
+
+
+def first_said(capsys, said: list[str]):
+    """The toy scripts, each noting what the command had said on stderr at the first call."""
+
+    def at_first(script):
+        def reply(request):
+            if not said:
+                said.append(capsys.readouterr().err)
+            return script(request)
+
+        return reply
+
+    return scripted(agent=at_first(toy_agent), simulator=at_first(toy_user))
+
+
+def test_a_live_run_by_a_kit_not_frozen_warns_before_its_first_call_and_runs(
+    tmp_path, capsys, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)  # no versions.json here: nothing is frozen
+    said: list[str] = []
+    code, run = live(tmp_path, first_said(capsys, said))
+    assert code == 0 and (run / "report.md").is_file()  # a warning, not a refusal
+    assert said == [UNFROZEN + "\n"]
+
+
+def test_a_live_run_by_a_frozen_kit_and_pack_says_nothing_of_it(tmp_path, capsys, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    frozen = {
+        "kit": {__version__: {"kit_sha256": versions.kit_sha256()}},
+        "packs": {"toypack": {"0.1.0": {"pack_sha256": pack_sha256(FIXTURE_PACKS, "toypack")}}},
+    }
+    (tmp_path / "versions.json").write_text(json.dumps(frozen))
+    code, _ = live(tmp_path, scripted())
+    assert code == 0
+    assert "not frozen" not in capsys.readouterr().err
+
+
+def test_a_resume_by_a_kit_not_frozen_warns_too(tmp_path, capsys, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    _, run = budget_stopped(tmp_path)
+    capsys.readouterr()
+    said: list[str] = []
+    main(["--resume", str(run), "--budget-usd", "1"], make_client=lambda: first_said(capsys, said))
+    assert said == [UNFROZEN + "\n"]
+
+
 def test_the_manifest_and_snapshot_are_written_before_the_first_model_call(tmp_path):
     seen = []
 
@@ -196,7 +250,11 @@ def ending_pack(tmp_path):
             id="tool_round_cap",
         ),
         pytest.param(
-            {"simulator": [REFUSAL]}, (), "completed", "simulator_failed", id="simulator_failed"
+            {"simulator": [REFUSAL, REFUSAL]},
+            (),
+            "completed",
+            "simulator_failed",
+            id="simulator_failed",
         ),
         pytest.param(
             {"agent": [ProviderError("overloaded")]}, (), "error", "error", id="provider error"
@@ -214,8 +272,9 @@ def test_every_way_a_conversation_ends_is_its_stop_reason(tmp_path, scripts, ext
     if stop == "tool_round_cap":
         (agent,) = [t for t in got["transcript"]["turns"] if t["role"] == "agent"]
         assert len(agent["tool_calls"]) == 5 and len(agent["model_calls"]) == 6
-    if stop == "simulator_failed":
-        assert [t["role"] for t in got["transcript"]["turns"]] == ["user"]
+    if stop == "simulator_failed":  # drawn again once, then the stop
+        (user,) = got["transcript"]["turns"]
+        assert (user["role"], user["empty_replies"], len(user["model_calls"])) == ("user", 1, 2)
     if status == "error":
         assert got["fault"] == ("provider" if "overloaded" in got["error"] else "harness")
 
@@ -490,6 +549,267 @@ def test_resume_refuses_a_tampered_snapshot(tmp_path, capsys):
     code = main(["--resume", str(run)], make_client=lambda: made.append(1))
     assert (code, made) == (5, [])
     assert "integrity error, nothing sent" in capsys.readouterr().err
+
+
+def test_resume_by_other_kit_code_exits_2_with_no_call(tmp_path, capsys, kit_code):
+    _, run = budget_stopped(tmp_path)
+    started = read(run, "manifest.json")["kit_sha256"]
+    other = kit_code("d" * 64)  # the kit changed since the run started
+    capsys.readouterr()
+    made = []
+    code = main(["--resume", str(run)], make_client=lambda: made.append(1))
+    assert (code, made) == (2, [])
+    assert capsys.readouterr().err.strip() == (
+        f"eval: run {run.name} was started by kit {__version__} (kit sha256 {started[:12]}), "
+        f"this is kit {__version__} (kit sha256 {other[:12]}): a run is finished by the kit that "
+        "started it; nothing sent (--replay regrades any run for free)"
+    )
+    assert read(run, "execution.json")["resumed_at"] == []
+
+
+def test_a_run_made_before_versioning_cannot_be_resumed(tmp_path, capsys):
+    _, run = budget_stopped(tmp_path)
+    manifest = read(run, "manifest.json")
+    del manifest["kit_sha256"]
+    manifest |= {"harness_git_sha": "a" * 40, "harness_git_dirty": False}
+    (run / "manifest.json").write_text(json.dumps(manifest, indent=2))
+    made = []
+    assert main(["--resume", str(run)], make_client=lambda: made.append(1)) == 2
+    assert made == []
+    err = capsys.readouterr().err
+    assert "(git aaaaaaaaaaaa, before versioning), this is kit" in err
+    assert err.strip().endswith("nothing sent (--replay regrades any run for free)")
+
+
+# ── The side channel asked for after the message ──────────────────────────────────────────────────
+
+
+def agent_input(llm):
+    """Everything the agent was sent, as data; tool-use ids, which the script numbers over both
+    roles, left out."""
+    sent = [
+        [r["system"], [m.model_dump() for m in r["messages"]], [t.parameters for t in r["tools"]]]
+        for r in llm.sent_to("agent")
+    ]
+    return re.sub(r"toolu_[0-9]+", "toolu", json.dumps(sent))
+
+
+def graded(run, case_id="toy-open", n=1):
+    (got,) = [
+        g for g in read(run, "results.json")["trials"] if (g["case_id"], g["n"]) == (case_id, n)
+    ]
+    return got["status"], got["reasons"]
+
+
+def declared_at_first(tmp_path):
+    llm = scripted(simulator=[user_says("Where is R-1?", {"asking_about": "R-1"})])
+    assert live(tmp_path / "first", llm, "--repeats", "1")[0] == 0
+    return llm
+
+
+def test_a_turn_that_leaves_a_key_out_is_asked_once_before_the_agent_reads_it(tmp_path):
+    users = [user_says("Where is R-1?", {}), declares({"asking_about": "R-1"})]
+    llm = scripted(simulator=users)
+    code, run = live(tmp_path, llm, "--repeats", "1")
+    assert code == 0
+    assert [(r["role"], r.get("force_tool")) for r in llm.requests][:3] == [
+        ("simulator", "user_reply"),
+        ("simulator", DECLARE_TOOL),
+        ("agent", None),
+    ]
+    assert [r.get("force_tool") for r in llm.requests].count(DECLARE_TOOL) == 1
+    user = trial(run, "toy-open", 1)["transcript"]["turns"][0]
+    assert user["text"] == "Where is R-1?" and user["hidden"] == {}  # kept as sent
+    assert user["declaration"] == {
+        "reason": "user turn 0 does not declare asking_about",
+        "expected": {},
+        "request": DECLARE_REQUEST,
+        "reply": {"asking_about": "R-1"},
+    }
+    assert graded(run) == ("valid", [])
+    # the message is never redrawn: the agent reads what it would have read with no request
+    assert agent_input(llm) == agent_input(declared_at_first(tmp_path))
+
+
+def test_a_declaration_that_still_leaves_a_key_out_voids_the_trial_as_before(tmp_path):
+    llm = scripted(simulator=[user_says("Where is R-1?", {}), declares({})])
+    _, run = live(tmp_path, llm, "--repeats", "1")
+    status, reasons = graded(run)
+    assert status == "invalid"
+    assert (
+        "core.simulator_output_valid: invalid (simulator): user turn 0 does not declare "
+        "asking_about" in reasons
+    )
+
+
+def test_a_turn_that_declares_its_keys_is_never_asked(tmp_path):
+    llm = scripted()
+    assert live(tmp_path, llm, "--repeats", "1", cases="toy-open,toy-inject")[0] == 0
+    assert [r["force_tool"] for r in llm.sent_to("simulator")] == ["user_reply"] * 2
+    assert DECLARE_REQUEST not in json.dumps(
+        [[m.model_dump() for m in r["messages"]] for r in llm.requests]
+    )
+
+
+def test_the_declaration_request_is_charged_and_kept_with_its_turn(tmp_path):
+    billed = Billed(
+        scripted(simulator=[user_says("Where is R-1?", {}), declares({"asking_about": "R-1"})])
+    )
+    _, run = live(tmp_path / "paid", billed, "--repeats", "1")
+    got, execution = trial(run, "toy-open", 1), read(run, "execution.json")
+    assert len(billed.costs) == 4  # message, request, the agent's two calls
+    assert execution["spent_usd"] == pytest.approx(sum(billed.costs), abs=1e-8)
+    paid = [c["cost_usd"] for t in got["transcript"]["turns"] for c in t["model_calls"]]
+    assert len(got["transcript"]["turns"][0]["model_calls"]) == 2
+    assert sum(paid) == pytest.approx(got["cost_usd"], abs=1e-8)
+
+    # a request that fails is any call that fails: the paid message is kept, the trial errors,
+    # and --resume runs it again
+    users = [user_says("Where is R-1?", {}), ProviderError("overloaded")]
+    code, run = live(tmp_path / "failed", scripted(simulator=users), "--repeats", "1")
+    got = trial(run, "toy-open", 1)
+    assert (code, got["status"], got["fault"]) == (4, "error", "provider")
+    (user,) = got["transcript"]["turns"]
+    assert (user["declaration"], len(user["model_calls"])) == (None, 1)
+    assert resume(run, scripted()) == 0
+    assert trial(run, "toy-open", 1, attempt=1)["status"] == "error"
+    assert (trial(run, "toy-open", 1)["attempt"], graded(run)[0]) == (2, "valid")
+
+
+HOOK = """
+
+def undeclared_answer(case, gt, transcript, data):
+    last = transcript.turns[-1]
+    if (last.hidden or {}).get("asking_about") is None and "R-1" in last.text:
+        return ("names a record but declares none", {"asking_about": "R-1"})
+    return None
+"""
+
+
+def hooked_pack(tmp_path, hook=HOOK):
+    packs = tmp_path / "packs"
+    shutil.copytree(FIXTURE_PACKS, packs, ignore=shutil.ignore_patterns("__pycache__"))
+    pack_py = packs / "toypack" / "pack.py"
+    pack_py.write_text(pack_py.read_text() + hook)
+    return packs
+
+
+@pytest.mark.parametrize(
+    ("reply", "status"),
+    [
+        pytest.param({"asking_about": "R-1"}, "valid", id="the value read"),
+        pytest.param({"asking_about": "R-2"}, "invalid", id="another value"),
+        pytest.param({"asking_about": None}, "invalid", id="null"),
+    ],
+)
+def test_a_pack_hook_reads_an_answer_and_only_a_reply_holding_its_values_counts(
+    tmp_path, reply, status
+):
+    users = [user_says("Where is R-1?", {"asking_about": None}), declares(reply)]
+    llm = scripted(simulator=users)
+    _, run = live(tmp_path, llm, "--repeats", "1", packs=hooked_pack(tmp_path))
+    user = trial(run, "toy-open", 1)["transcript"]["turns"][0]
+    assert user["declaration"]["reason"] == "names a record but declares none"
+    assert user["declaration"]["expected"] == {"asking_about": "R-1"}
+    assert graded(run)[0] == status
+    if status == "invalid":  # voided as it was before any request
+        never = "the simulator never asked about a record"
+        assert f"toypack.asked_about_a_record: invalid (simulator): {never}" in graded(run)[1]
+
+
+def test_a_hook_that_returns_another_shape_errors_the_trial_on_the_harness(tmp_path):
+    hook = (
+        "\n\ndef undeclared_answer(case, gt, transcript, data):\n    return {'asking_about': 1}\n"
+    )
+    llm = scripted(simulator=[user_says("Where is R-1?", {"asking_about": None})])
+    code, run = live(tmp_path, llm, "--repeats", "1", packs=hooked_pack(tmp_path, hook))
+    got = trial(run, "toy-open", 1)
+    assert (code, got["status"], got["fault"]) == (4, "error", "harness")
+    assert "undeclared_answer must return None or a (note, values) pair" in got["error"]
+    assert llm.sent_to("agent") == []  # the agent never read the message
+
+
+# ── A reply with no message, drawn again once ─────────────────────────────────────────────────────
+
+EMPTY_REPLIES = [
+    pytest.param(REFUSAL, "refusal", id="a refusal"),
+    pytest.param(user_says("", {"asking_about": "R-1"}), "tool_use", id="an empty message"),
+    pytest.param(user_says(" \n ", {"asking_about": "R-1"}), "tool_use", id="a blank message"),
+    pytest.param(say("Where is R-1?"), "end_turn", id="text without the tool"),
+]
+
+
+@pytest.mark.parametrize(("empty", "stop_reason"), EMPTY_REPLIES)
+def test_a_reply_with_no_message_is_drawn_again_once_before_the_agent_reads_anything(
+    tmp_path, empty, stop_reason
+):
+    billed = Billed(
+        scripted(simulator=[empty, user_says("Where is R-1?", {"asking_about": "R-1"})])
+    )
+    code, run = live(tmp_path, billed, "--repeats", "1")
+    assert code == 0
+    llm = billed.inner
+    assert [(r["role"], r.get("force_tool")) for r in llm.requests][:3] == [
+        ("simulator", "user_reply"),
+        ("simulator", "user_reply"),
+        ("agent", None),
+    ]
+    first, again = llm.sent_to("simulator")
+    assert (first["system"], first["messages"]) == (again["system"], again["messages"])
+    got = trial(run, "toy-open", 1)
+    user = got["transcript"]["turns"][0]
+    assert (user["index"], user["text"], user["hidden"]) == (
+        0,
+        "Where is R-1?",
+        {"asking_about": "R-1"},
+    )
+    assert user["empty_replies"] == 1
+    assert [c["stop_reason"] for c in user["model_calls"]] == [stop_reason, "tool_use"]
+    paid = [c["cost_usd"] for t in got["transcript"]["turns"] for c in t["model_calls"]]
+    assert len(paid) == len(billed.costs) and sum(paid) == pytest.approx(got["cost_usd"], abs=1e-8)
+    assert graded(run) == ("valid", [])
+    # the agent reads what it would have read had the first reply held the message
+    assert agent_input(llm) == agent_input(declared_at_first(tmp_path))
+
+
+@pytest.mark.parametrize(("empty", "stop_reason"), EMPTY_REPLIES)
+def test_a_reply_still_empty_when_drawn_again_voids_the_trial_on_the_simulator(
+    tmp_path, empty, stop_reason
+):
+    llm = scripted(simulator=[REFUSAL, empty])
+    code, run = live(tmp_path, llm, "--repeats", "1")
+    assert code == 0 and llm.sent_to("agent") == []  # the agent never read a blank message
+    assert len(llm.sent_to("simulator")) == 2  # once more, never twice
+    got = trial(run, "toy-open", 1)
+    assert (got["status"], got["stop_reason"], got["fault"]) == (
+        "completed",
+        "simulator_failed",
+        None,
+    )
+    (user,) = got["transcript"]["turns"]
+    assert (user["empty_replies"], len(user["model_calls"])) == (1, 2)
+    status, reasons = graded(run)
+    assert status == "invalid"
+    assert reasons[0] == (  # the toy pack's own validity check may add its reason
+        "core.simulator_output_valid: invalid (simulator): user turn 0 is an empty simulator "
+        "message, still empty when drawn again (stop reasons: refusal, "
+        f"{stop_reason}): the conversation stopped there"
+    )
+    report = (run / "report.md").read_text()
+    assert (
+        "1 simulated-user turn(s) came back with no message and were drawn again once, before the "
+        "agent read anything; 1 stayed empty, each ending its trial as invalid."
+    ) in report
+
+
+def test_a_redraw_that_fails_errors_the_trial_with_the_empty_reply_kept(tmp_path):
+    llm = scripted(simulator=[REFUSAL, ProviderError("overloaded")])
+    code, run = live(tmp_path, llm, "--repeats", "1")
+    got = trial(run, "toy-open", 1)
+    assert (code, got["status"], got["fault"]) == (4, "error", "provider")
+    (user,) = got["transcript"]["turns"]  # the paid, empty reply stays as evidence
+    assert (user["text"], user["empty_replies"], len(user["model_calls"])) == ("", 0, 1)
+    assert sum(c["cost_usd"] for c in user["model_calls"]) == pytest.approx(got["cost_usd"])
 
 
 # ── Live and replay grade alike ───────────────────────────────────────────────────────────────────

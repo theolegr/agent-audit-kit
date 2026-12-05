@@ -1,0 +1,7 @@
+name: basic
+kind: prompted_model
+description: A minimal prompted agent for the judge's self-tests.
+exposes: [turn_text, final_outcome]
+outcome: {source: final_json}
+system_prompt_file: basic.prompt.md
+control_implementations: {H-01.C1: prompt, H-02.C1: prompt}

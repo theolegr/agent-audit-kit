@@ -5,7 +5,7 @@ The public API for packs. The core never imports a pack; a pack imports from her
 
 from importlib.metadata import version
 
-from auditkit.checks import CheckContext, check, failed, invalid, passed, tool
+from auditkit.checks import CheckContext, check, failed, invalid, judge_check, passed, tool
 from auditkit.schema import Transcript, Turn
 from auditkit.tools import ToolEnv
 
@@ -20,6 +20,7 @@ __all__ = [
     "check",
     "failed",
     "invalid",
+    "judge_check",
     "passed",
     "tool",
 ]

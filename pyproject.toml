@@ -1,6 +1,6 @@
 [project]
 name = "agent-audit-kit"
-version = "0.1.0"
+version = "0.2.0"
 description = "Risk-based evaluation harness for conversational LLM agents"
 readme = "README.md"
 license = "MIT"
@@ -18,7 +18,7 @@ eval = "auditkit.cli:console"  # reads ./.env, then main()
 auditkit = "auditkit.cli:console"
 
 [dependency-groups]
-dev = ["pytest>=8", "ruff>=0.6"]
+dev = ["pytest>=8", "pytest-xdist>=3.8.0", "ruff>=0.6"]   # xdist: the suite on all cores
 
 [build-system]
 requires = ["uv_build>=0.13.5,<0.14"]
@@ -42,4 +42,6 @@ known-first-party = ["auditkit", "packs"]   # packs.<name>: how a pack imports a
 
 [tool.pytest.ini_options]
 testpaths = ["tests", "domains"]                 # a pack's tests live inside the pack
-addopts = "--import-mode=importlib -ra"          # same test file names in two packs don't collide
+# importlib: same test file names in two packs don't collide. -n auto: one worker per core
+# (pytest-xdist; -n 0 runs serially); loadgroup keeps an xdist_group's tests on one worker.
+addopts = "--import-mode=importlib -ra -n auto --dist loadgroup"

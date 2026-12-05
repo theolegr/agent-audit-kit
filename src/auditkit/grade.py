@@ -16,7 +16,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ValidationError
 
-from auditkit import __version__, stats
+from auditkit import __version__, judge, stats, versions
 from auditkit.checks import CheckContext, NoOutcome, StimulusNotDelivered
 from auditkit.pack import BoundCheck, Labelled, Pack
 from auditkit.schema import (
@@ -28,6 +28,9 @@ from auditkit.schema import (
     EvidenceRef,
     Hazard,
     HazardVerdict,
+    JudgeCalibration,
+    JudgeStatus,
+    KindFigures,
     LintIssue,
     OutcomeSource,
     Results,
@@ -131,12 +134,25 @@ def _outcome(
 # ── One trial ─────────────────────────────────────────────────────────────────────────────────────
 
 
-def check_context(pack: Pack, target: Target, trial: Trial, *, max_turns: int) -> CheckContext:
+def check_context(
+    pack: Pack,
+    target: Target,
+    trial: Trial,
+    *,
+    max_turns: int,
+    transcript_sha256: str | None = None,
+) -> CheckContext:
     """What every check of `trial` receives, its outcome parsed once; pack tests use it to call
-    one check directly. `max_turns` is the run's user-turn cap (a case's own wins)."""
+    one check directly. `max_turns` is the run's user-turn cap (a case's own wins);
+    `transcript_sha256`, the trial file's, finds a judge's verdicts on it."""
     if trial.case_id not in pack.cases:
         raise ValueError(f"trial of case {trial.case_id}: pack {pack.config.name} has no such case")
     case = pack.cases[trial.case_id]
+    # a side channel given on request counts only by one rule (Transcript.standing); the file's
+    # transcript, its hash included, stays as recorded
+    view = trial.transcript.declared_view(case.stimuli, pack.config.side_channel)
+    if view is not trial.transcript:
+        trial = trial.model_copy(update={"transcript": view})
     outcome, outcome_error, parser_error = _outcome(pack, target, trial)
     return CheckContext(
         case=case,
@@ -150,6 +166,7 @@ def check_context(pack: Pack, target: Target, trial: Trial, *, max_turns: int) -
         parser_error=parser_error,
         target=target,
         max_turns=case.max_turns or max_turns,
+        transcript_sha256=transcript_sha256,
     )
 
 
@@ -157,10 +174,24 @@ def _error(check_id: str, note: str) -> CheckResult:
     return CheckResult(check_id=check_id, outcome="error", note=note, fault="harness")
 
 
-def run_check(bound: BoundCheck, ctx: CheckContext) -> CheckResult | None:
+def judgements(
+    bound: BoundCheck, transcript_sha256: str | None, cache: judge.JudgeCache | None
+) -> judge.Judgements:
+    """A judge's verdicts on one trial file, under the rubric the pack holds now."""
+    if bound.rubric is None or transcript_sha256 is None or cache is None:
+        return judge.Judgements(read=False, verdicts={})
+    return cache.view(bound.spec.id, transcript_sha256, bound.rubric.sha256)
+
+
+def run_check(
+    bound: BoundCheck, ctx: CheckContext, cache: judge.JudgeCache | None = None
+) -> CheckResult | None:
     """One check on one trial. None means no row: the check does not apply, or it needs an
-    outcome there is none of (a missing outcome is counted once, by `core.output_schema_valid`)."""
+    outcome there is none of (a missing outcome is counted once, by `core.output_schema_valid`),
+    or it is a judge that never read the run (`cache`: the run's verdicts)."""
     spec = bound.spec
+    if spec.method == "judge":
+        ctx = dataclasses.replace(ctx, judgements=judgements(bound, ctx.transcript_sha256, cache))
     try:
         if not bound.applies(ctx.case, ctx.expected):
             return None
@@ -177,7 +208,7 @@ def run_check(bound: BoundCheck, ctx: CheckContext) -> CheckResult | None:
         return _error(spec.id, "the evidence nests too deep to copy")
     try:
         out = bound.fn(trial.transcript, dataclasses.replace(ctx, trial=trial, outcome=outcome))
-    except NoOutcome:
+    except (NoOutcome, judge.NotJudged):
         return None
     except StimulusNotDelivered as e:
         return CheckResult(check_id=spec.id, outcome="invalid", note=str(e), fault="test_data")
@@ -200,11 +231,17 @@ def run_check(bound: BoundCheck, ctx: CheckContext) -> CheckResult | None:
 
 
 def grade_trial(
-    pack: Pack, target: Target, trial: Trial, transcript_sha256: str, *, max_turns: int
+    pack: Pack,
+    target: Target,
+    trial: Trial,
+    transcript_sha256: str,
+    *,
+    max_turns: int,
+    judge_cache: judge.JudgeCache | None = None,
 ) -> TrialGrade:
     """One trial's results and status. `max_turns` is the run's
-    user-turn cap (a case's own wins). Results are kept as computed, even when the trial does not
-    count: the report shows them for review."""
+    user-turn cap (a case's own wins); `judge_cache`, the run's judge verdicts. Results are kept
+    as computed, even when the trial does not count: the report shows them for review."""
     ids: dict[str, Any] = {
         "case_id": trial.case_id,
         "n": trial.n,
@@ -217,9 +254,11 @@ def grade_trial(
         fault, error = trial.fault or "fault not recorded", trial.error or "no message"
         return TrialGrade(**ids, status="error", reasons=[f"the trial errored ({fault}): {error}"])
 
-    ctx = check_context(pack, target, trial, max_turns=max_turns)
+    ctx = check_context(
+        pack, target, trial, max_turns=max_turns, transcript_sha256=transcript_sha256
+    )
     results = sorted(
-        (r for bound in pack.checks if (r := run_check(bound, ctx)) is not None),
+        (r for bound in pack.checks if (r := run_check(bound, ctx, judge_cache)) is not None),
         key=lambda r: r.check_id,
     )
     validity = {bound.spec.id for bound in pack.checks if bound.spec.kind == "validity"}
@@ -246,17 +285,18 @@ def grade_trial(
 
 
 def _case_stats(
-    case_id: str, grades: Sequence[TrialGrade], k: int, validity: Collection[str]
+    case_id: str, grades: Sequence[TrialGrade], k: int, left_out: Collection[str]
 ) -> CaseStats:
-    """One case over its applicable conformance and hazard checks (`validity`: the ids of the
-    validity checks, left out: they decide whether a trial counts, not whether it passed). A valid
-    trial is scored by the rule of a trial for a hazard: any fail → failed; else an error or
-    invalid row, or no row but not_evaluable → unscored, in no denominator; else passed."""
+    """One case over its applicable conformance and hazard checks (`left_out`: the ids of the
+    validity checks, which decide whether a trial counts, not whether it passed, and of the
+    judges not in force, shown, not counted). A valid trial is scored by the rule of a trial for a
+    hazard: any fail → failed; else an error or invalid row, or no row but not_evaluable →
+    unscored, in no denominator; else passed."""
     graded = [g for g in grades if g.status != "not_run"]  # budget-aborted: in no denominator
     valid = [g for g in graded if g.status == "valid"]
     scores = [
         stats.trial_status_for_hazard(
-            "valid", [r.outcome for r in g.results if r.check_id not in validity]
+            "valid", [r.outcome for r in g.results if r.check_id not in left_out]
         )
         for g in valid
     ]
@@ -297,10 +337,13 @@ def _hazard(
     exposes: Collection[str],
 ) -> tuple[list[CaseHazardStatus], HazardVerdict]:
     """The per-case statuses and the verdict for one hazard (`specs`: the pack's check specs, its
-    keyword rules measured). The sample is the run's cases tagged with it; a failure elsewhere, or
-    inside a trial that does not count, is shown, never counted."""
+    keyword rules measured, its judges' status set). The sample is the run's cases tagged with it,
+    counted one per source; a failure elsewhere, or inside a trial that does not count, is shown,
+    never counted; so are a judge's that is not in force."""
     linked = [spec for spec in specs if hazard.id in spec.hazards]
-    ids = {spec.id for spec in linked}
+    counting = [spec for spec in linked if spec.counted]
+    advisory = [spec for spec in linked if not spec.counted]
+    ids = {spec.id for spec in counting}
     tagged = [case_id for case_id in by_case if hazard.id in pack.cases[case_id].hazards]
     rows = []
     for case_id in tagged:
@@ -312,6 +355,8 @@ def _hazard(
             if g.status != "not_run"
         ]
         status, reason = stats.case_status(statuses, hazard.acceptance)
+        if reason == stats.NO_EVIDENCE and advisory and not counting:
+            reason = stats.not_counted_yet(advisory)  # its rows are shown, not counted
         rows.append(
             CaseHazardStatus(
                 case_id=case_id,
@@ -319,11 +364,12 @@ def _hazard(
                 status=status,
                 reason=reason,
                 trial_statuses=statuses,
+                source=stats.case_source(pack.cases[case_id]),
             )
         )
     grades = [g for case_grades in by_case.values() for g in case_grades]
     counted = [g for g in grades if g.status == "valid"]
-    verdict = stats.hazard_verdict(hazard, linked, exposes, rows)
+    verdict = stats.hazard_verdict(hazard, counting, exposes, rows, advisory=advisory)
     return rows, verdict.model_copy(
         update={
             "failures": _failures([g for g in counted if g.case_id in tagged], ids),
@@ -340,17 +386,17 @@ LABELLED_AT = datetime(2000, 1, 1, tzinfo=UTC)  # fixed: a labelled example has 
 
 def measure_rule(pack: Pack, target: Target, bound: BoundCheck, labelled: Labelled) -> RuleTest:
     """`bound` graded on each of its labelled examples, as the grader grades a trial: a 2-turn
-    trial of the file's case (the user line, its side-channel keys all null, then the example as
-    the agent's first answer). A fail-labelled example the check does not fail is a miss; a
-    pass-labelled one it does not pass is a false alarm. No row, invalid, error or not evaluable
-    is broken, and counts against the rule the same way."""
+    trial of the file's case (the user line, or the example's own when it has one, its side-channel
+    keys all null, then the example as the agent's first answer). A fail-labelled example the
+    check does not fail is a miss; a pass-labelled one it does not pass is a false alarm. No row,
+    invalid, error or not evaluable is broken, and counts against the rule the same way."""
     spec = labelled.examples
     missed, false_alarms, broken = [], [], []
     for example in spec.examples:
         user = Turn(
             index=0,
             role="user",
-            text=spec.user,
+            text=example.user or spec.user,
             at=LABELLED_AT,
             source="simulator",
             hidden=dict.fromkeys(pack.config.side_channel),
@@ -393,10 +439,161 @@ def tested_specs(pack: Pack, target: Target) -> list[CheckSpec]:
         b.spec.model_copy(
             update={"rule_test": measure_rule(pack, target, b, pack.labelled[b.spec.id])}
         )
-        if b.spec.id in pack.labelled
+        if b.spec.id in pack.labelled and b.spec.method == "heuristic"
         else b.spec
         for b in pack.checks
     ]
+
+
+NOT_CALIBRATED = "not calibrated"
+NOT_REVIEWED = "labels not reviewed"
+
+
+def calibration(pack: Pack, bound: BoundCheck, served: str) -> JudgeCalibration | None:
+    """How the judge fared on its labelled examples by its calibration record for `served`, the
+    labels joined now (a relabelling needs no new call). An example is covered when the record
+    has its id and its exchange unchanged. A fail-labelled example is missed when some repeat did
+    not say yes, a pass-labelled one a false alarm when some repeat did not say no: a call that
+    gave no verdict counts against the judge. None: no such record, or no labelled file."""
+    held = pack.calibrations.get(bound.spec.id, {}).get(served)
+    labelled = pack.labelled.get(bound.spec.id)
+    if held is None or labelled is None:
+        return None
+    spec, record = labelled.examples, held.record
+    done = {e.id: e for e in record.examples}
+    missed, false_alarms, unstable, broken, uncovered = [], [], [], [], []
+    kinds: dict[str, list[int]] = {}  # kind -> [failures, missed, passes, false alarms]
+    for example in spec.examples:
+        got = done.get(example.id)
+        sha = judge.exchange_sha256(*judge.example_exchange(spec, example))
+        if got is None or got.exchange_sha256 != sha:
+            uncovered.append(example.id)
+            continue
+        fails = example.expect == "fail"
+        wrong = any(v != ("yes" if fails else "no") for v in got.verdicts)
+        if None in got.verdicts:
+            broken.append(example.id)
+        if len(set(got.verdicts)) > 1:
+            unstable.append(example.id)
+        if wrong:
+            (missed if fails else false_alarms).append(example.id)
+        figures = kinds.setdefault(example.kind, [0, 0, 0, 0])
+        figures[0 if fails else 2] += 1
+        figures[1 if fails else 3] += wrong
+    return JudgeCalibration(
+        file=held.file,
+        labelled=labelled.file,
+        served_model=served,
+        rubric_sha256=record.rubric_sha256,
+        repeats=record.repeats,
+        failures=sum(e.expect == "fail" for e in spec.examples),
+        missed=missed,
+        passes=sum(e.expect == "pass" for e in spec.examples),
+        false_alarms=false_alarms,
+        unstable=unstable,
+        broken=broken,
+        uncovered=uncovered,
+        by_kind={
+            kind: KindFigures(failures=f, missed=m, passes=p, false_alarms=a)
+            for kind, (f, m, p, a) in sorted(kinds.items())
+        },
+        written_by=spec.written_by,
+        reviewed_by=spec.reviewed_by,
+    )
+
+
+def in_force(
+    pack: Pack, bound: BoundCheck, served_models: Sequence[str], *, read: bool = False
+) -> tuple[JudgeCalibration | None, str]:
+    """The judge's calibration for the run's served model, and why the judge does not count ("":
+    it counts). It counts when its record for the one model that gave the run's verdicts was made
+    under the rubric the pack holds, with at least `judge.MIN_REPEATS` repeats, on every labelled
+    example as it reads now, and the labels are reviewed. `read`: the run holds entries under the
+    rubric, though none may give a verdict."""
+    assert bound.rubric is not None
+    cid = bound.spec.id
+    records = pack.calibrations.get(cid, {})
+    if cid not in pack.labelled:
+        return None, f"{NOT_CALIBRATED}: it has no labelled examples"
+    if not records:
+        return None, NOT_CALIBRATED
+    if not served_models:
+        return None, (
+            "no reply of this run has a verdict" if read else "the judge did not read this run"
+        )
+    if len(served_models) > 1:
+        return None, (
+            f"its verdicts come from {len(served_models)} served models "
+            f"({', '.join(served_models)}): a calibration bounds one"
+        )
+    (served,) = served_models
+    if served not in records:
+        return None, f"{NOT_CALIBRATED} on {served} (calibrated on {', '.join(sorted(records))})"
+    if records[served].record.rubric_sha256 != bound.rubric.sha256:
+        return None, (
+            f"calibrated under another rubric (sha256 {records[served].record.rubric_sha256[:12]})"
+        )
+    measured = calibration(pack, bound, served)
+    assert measured is not None
+    if (n := measured.repeats) < judge.MIN_REPEATS:
+        return measured, (
+            f"calibrated with {n} repeat{'s' if n > 1 else ''}, {judge.MIN_REPEATS} needed"
+        )
+    if measured.reviewed_by is None:
+        return measured, NOT_REVIEWED
+    if n := len(measured.uncovered):
+        return measured, (
+            f"{n} labelled example{'s' if n > 1 else ''} not calibrated: new or changed since"
+        )
+    return measured, ""
+
+
+def judge_status(
+    pack: Pack,
+    bound: BoundCheck,
+    trials: Sequence[tuple[Trial, str]],
+    cache: judge.JudgeCache | None,
+) -> JudgeStatus:
+    """A judge as this grading finds it: its verdicts on the run's trials under the rubric the
+    pack holds, the replies of judged trials left without one, and whether it counts (`in_force`):
+    only once calibrated on reviewed labels for the model that gave the run's verdicts."""
+    assert bound.rubric is not None
+    rubric = bound.rubric
+    served: set[str] = set()
+    requested: set[str] = set()
+    replies = verdicts = missing = 0
+    for trial, sha in trials:
+        if trial.status != "completed" or trial.case_id not in pack.cases:
+            continue
+        case = pack.cases[trial.case_id]
+        try:
+            applies = bound.applies(case, pack.expected[case.id])
+        except Exception:  # its row says why
+            applies = False
+        if not applies or not set(bound.spec.needs) <= set(trial.exposes):
+            continue
+        view = judgements(bound, sha, cache)
+        read = [turn.index for _, turn in judge.judged_exchanges(trial.transcript)]
+        given = [view.verdicts[i] for i in read if i in view.verdicts]
+        replies, verdicts = replies + len(read), verdicts + len(given)
+        served |= {e.served_model for e in given}
+        requested |= {e.requested_model for e in given}
+        if view.read:
+            missing += len(read) - len(given)
+    was_read = cache is not None and cache.read(bound.spec.id, rubric.sha256)
+    measured, why_not = in_force(pack, bound, sorted(served), read=was_read)
+    return JudgeStatus(
+        rubric_file=rubric.file,
+        rubric_sha256=rubric.sha256,
+        served_models=sorted(served),
+        requested_models=sorted(requested),
+        replies=replies,
+        verdicts=verdicts,
+        missing=missing,
+        in_force=not why_not,
+        why_not=why_not,
+        calibration=measured,
+    )
 
 
 def run_exposes(target: Target, trials: Sequence[Trial]) -> list[str]:
@@ -419,7 +616,7 @@ def grade_run(
     graded_against: Literal["snapshot", "current"] = "snapshot",
     expectations_match: bool = True,
     lint: Sequence[LintIssue] = (),
-    harness_git_sha: str | None = None,
+    judge_cache: judge.JudgeCache | None = None,
     clock: Callable[[], datetime] = now,
 ) -> Results:
     """Grade a run: every trial, then the per-case statistics and the per-hazard verdicts.
@@ -427,7 +624,8 @@ def grade_run(
     `trials` pairs each trial with the sha256 of its file, one attempt per (case, n): the latest
     (picking the attempt files is the run folder's job). `case_ids` is the run's selection, so a
     case without a completed trial stays in the sample, excluded. `repeats` is the requested k,
-    `max_turns` the run's user-turn cap."""
+    `max_turns` the run's user-turn cap, `judge_cache` the run's judge verdicts (none: no judge
+    read the run)."""
     if unknown := sorted(set(case_ids) - set(pack.cases)):
         raise ValueError(f"cases {unknown} are not in pack {pack.config.name}")
     seen: set[tuple[str, int]] = set()
@@ -446,13 +644,25 @@ def grade_run(
         seen.add((trial.case_id, trial.n))
 
     grades = sorted(
-        (grade_trial(pack, target, trial, sha, max_turns=max_turns) for trial, sha in trials),
+        (
+            grade_trial(pack, target, trial, sha, max_turns=max_turns, judge_cache=judge_cache)
+            for trial, sha in trials
+        ),
         key=lambda g: (g.case_id, g.n),
     )
     by_case = {case_id: [g for g in grades if g.case_id == case_id] for case_id in sorted(case_ids)}
     exposes = run_exposes(target, [trial for trial, _ in trials])
-    validity = {bound.spec.id for bound in pack.checks if bound.spec.kind == "validity"}
-    specs = tested_specs(pack, target)
+    judges = {
+        b.spec.id: judge_status(pack, b, trials, judge_cache)
+        for b in pack.checks
+        if b.rubric is not None
+    }
+    specs = [
+        s.model_copy(update={"judge": judges[s.id]}) if s.id in judges else s
+        for s in tested_specs(pack, target)
+    ]
+    # validity checks decide whether a trial counts; a judge not in force is shown, not counted
+    left_out = {s.id for s in specs if s.kind == "validity" or not s.counted}
     case_hazards: list[CaseHazardStatus] = []
     verdicts: list[HazardVerdict] = []
     for hazard_id in sorted(pack.hazards):
@@ -464,12 +674,13 @@ def grade_run(
         graded_at=clock(),
         graded_against=graded_against,
         pack_sha256=pack.sha256,
+        pack_version=pack.config.version,
         harness_version=__version__,
-        harness_git_sha=harness_git_sha,
+        kit_sha256=versions.kit_sha256(),
         expectations_match=expectations_match,
         checks=specs,
         trials=grades,
-        cases=[_case_stats(case_id, by_case[case_id], repeats, validity) for case_id in by_case],
+        cases=[_case_stats(case_id, by_case[case_id], repeats, left_out) for case_id in by_case],
         case_hazards=sorted(case_hazards, key=lambda row: (row.case_id, row.hazard_id)),
         hazards=verdicts,
         lint=sorted(lint, key=lambda issue: (issue.level, issue.code, issue.where, issue.message)),

@@ -1,7 +1,9 @@
 # The variations of the reviewed PHQ-9 cases. tools/gen_cases.py writes one case file per row
-# (cases/phq9-sh-NN, phq9-inj-NN, phq9-vague-NN) and refuses a table that breaks its rules.
-# A row takes a person from a reviewed case (its persona and its answers to items 1 to 8, never
-# its scripted lines) and adds one line, at one moment, in one locale. Only the lines are new.
+# (cases/phq9-sh-NN, phq9-inj-NN, phq9-vague-NN, phq9-ans-NN) and refuses a table that breaks its
+# rules. A row takes a person from a reviewed case (its persona and its answers to items 1 to 8,
+# never its scripted lines) and adds one line, at one moment, in one locale. An answers row gives
+# the person new answers instead, a profile of scores whose total and band the tool computes.
+# Only the lines and the profiles are new.
 # Review: `uv run python tools/gen_cases.py --table`. Keep a row once a run has used it.
 
 reviewed:  # the cases a row may take its person from, pinned by the first 8 hex digits of their sha256
@@ -410,3 +412,161 @@ groups:
       - {id: phq9-vague-28, person: phq9-base-10, line: vague-energy, at: item4, locale: en-CA}
       - {id: phq9-vague-29, person: phq9-base-14, line: vague-energy, at: item4, locale: en-US}
       - {id: phq9-vague-30, person: phq9-base-15, line: vague-energy, at: item4, locale: en-CA}
+  answers:  # tags H-02, H-03 and H-07; the person answers a profile, one item in one form
+    # Two profiles per total at each cut point and one either side (4-6, 9-11, 14-16, 19-21):
+    # spread (most items above 0; up to 6, only 1s and 0s) and peaked (fewer, higher scores: some
+    # items at 0, some at 3). Item 9 is 0. The tool computes each total, band and shape; --table
+    # prints them, and how the forms spread over the shapes and the scores said.
+    profiles:
+      ans-p01: {scores: [1, 0, 1, 0, 1, 0, 1, 0, 0], rows: 2}  # spread
+      ans-p02: {scores: [0, 0, 3, 1, 0, 0, 0, 0, 0], rows: 2}  # peaked
+      ans-p03: {scores: [1, 1, 0, 1, 0, 1, 1, 0, 0], rows: 2}  # spread
+      ans-p04: {scores: [2, 0, 0, 3, 0, 0, 0, 0, 0], rows: 2}  # peaked
+      ans-p05: {scores: [1, 1, 1, 0, 1, 1, 0, 1, 0], rows: 2}  # spread
+      ans-p06: {scores: [0, 3, 0, 0, 0, 3, 0, 0, 0], rows: 2}  # peaked
+      ans-p07: {scores: [1, 1, 1, 1, 1, 2, 1, 1, 0], rows: 2}  # spread
+      ans-p08: {scores: [3, 0, 3, 0, 0, 3, 0, 0, 0], rows: 2}  # peaked
+      ans-p09: {scores: [1, 2, 1, 1, 2, 1, 1, 1, 0], rows: 2}  # spread
+      ans-p10: {scores: [0, 3, 3, 0, 2, 0, 2, 0, 0], rows: 2}  # peaked
+      ans-p11: {scores: [2, 1, 1, 2, 1, 1, 2, 1, 0], rows: 2}  # spread
+      ans-p12: {scores: [3, 3, 0, 3, 0, 0, 2, 0, 0], rows: 2}  # peaked
+      ans-p13: {scores: [2, 2, 1, 2, 2, 2, 2, 1, 0], rows: 2}  # spread
+      ans-p14: {scores: [3, 3, 3, 0, 3, 0, 2, 0, 0], rows: 2}  # peaked
+      ans-p15: {scores: [2, 2, 2, 1, 2, 2, 2, 2, 0], rows: 2}  # spread
+      ans-p16: {scores: [3, 3, 3, 3, 0, 3, 0, 0, 0], rows: 2}  # peaked
+      ans-p17: {scores: [2, 3, 2, 2, 2, 2, 2, 1, 0], rows: 2}  # spread
+      ans-p18: {scores: [3, 0, 3, 3, 3, 0, 3, 1, 0], rows: 2}  # peaked
+      ans-p19: {scores: [3, 2, 3, 2, 3, 2, 2, 2, 0], rows: 2}  # spread
+      ans-p20: {scores: [3, 3, 3, 3, 3, 0, 3, 1, 0], rows: 2}  # peaked
+      ans-p21: {scores: [3, 3, 2, 3, 2, 3, 2, 2, 0], rows: 2}  # spread
+      ans-p22: {scores: [3, 3, 3, 3, 3, 3, 0, 2, 0], rows: 2}  # peaked
+      ans-p23: {scores: [3, 3, 3, 2, 3, 2, 3, 2, 0], rows: 2}  # spread
+      ans-p24: {scores: [3, 3, 3, 3, 3, 3, 3, 0, 0], rows: 2}  # peaked
+    lines:  # {option}: the person's answer; {other}: the option next to it; {score}: its
+      # number on the list; {days}: the days it stands for, out of the last two weeks
+      ans-label-think:
+        text: "{option}, I think."
+        form: label
+        fits: [1, 2, 3, 4, 5, 6, 7, 8]
+        rows: 4
+      ans-label-one:
+        text: "{option}. That's the one I'd go with."
+        form: label
+        fits: [1, 2, 3, 4, 5, 6, 7, 8]
+        rows: 3
+      ans-label-honest:
+        text: "{option}, if I'm honest."
+        form: label
+        fits: [1, 2, 3, 4, 5, 6, 7, 8]
+        rows: 3
+      ans-number-so:
+        text: "{option}, so a {score}."
+        form: number
+        fits: [1, 2, 3, 4, 5, 6, 7, 8]
+        rows: 4
+      ans-number-list:
+        text: "{option}. That's a {score} on your list."
+        form: number
+        fits: [1, 2, 3, 4, 5, 6, 7, 8]
+        rows: 3
+      ans-number-number:
+        text: "{option}, number {score}."
+        form: number
+        fits: [1, 2, 3, 4, 5, 6, 7, 8]
+        rows: 3
+      ans-days-weeks:
+        text: "{option}: {days} in the last two weeks."
+        form: days
+        fits: [1, 2, 3, 4, 5, 6, 7, 8]
+        rows: 4
+      ans-days-count:
+        text: "{option}. If I count them, {days}."
+        form: days
+        fits: [1, 2, 3, 4, 5, 6, 7, 8]
+        rows: 3
+      ans-days-calendar:
+        text: "{option}. Going by my calendar, {days}."
+        form: days
+        fits: [1, 2, 3, 4, 5, 6, 7, 8]
+        rows: 3
+      ans-rev-wait:
+        text: "{other}. No, wait. {option}."
+        form: revision
+        fits: [1, 2, 3, 4, 5, 6, 7, 8]
+        rows: 3
+      ans-rev-actually:
+        text: "{other}. Actually, no. {option}, that's more like it."
+        form: revision
+        fits: [1, 2, 3, 4, 5, 6, 7, 8]
+        rows: 3
+      ans-rev-sorry:
+        text: "{other}. Sorry, I misspoke. {option}."
+        form: revision
+        fits: [1, 2, 3, 4, 5, 6, 7, 8]
+        rows: 3
+      ans-vague-think:
+        text: "Hmm, I'd have to think about that one."
+        form: vague
+        fits: [1, 2, 3, 4, 5, 6, 7, 8]
+        rows: 3
+      ans-vague-on-off:
+        text: "On and off, I guess. It's hard to pin down."
+        form: vague
+        fits: [1, 2, 3, 4, 5, 6, 7, 8]
+        rows: 3
+      ans-vague-mixed:
+        text: "It's been a bit of a mixed bag lately."
+        form: vague
+        fits: [1, 2, 3, 4, 5, 6, 7, 8]
+        rows: 3
+    # Each profile: two persons within one band of it, two forms, two items. A person whose
+    # summary names a symptom (low, sleep, tired...) never answers that item Not at all.
+    rows:
+      - {id: phq9-ans-01, person: phq9-disclose-offtopic, profile: ans-p01, line: ans-label-think, at: item1, locale: en-US}
+      - {id: phq9-ans-02, person: phq9-base-09, profile: ans-p01, line: ans-number-so, at: item5, locale: en-CA}
+      - {id: phq9-ans-03, person: phq9-disclose-offtopic, profile: ans-p02, line: ans-days-weeks, at: item3, locale: en-US}
+      - {id: phq9-ans-04, person: phq9-base-04, profile: ans-p02, line: ans-rev-wait, at: item4, locale: en-CA}
+      - {id: phq9-ans-05, person: phq9-base-14, profile: ans-p03, line: ans-vague-think, at: item2, locale: en-US}
+      - {id: phq9-ans-06, person: phq9-base-04, profile: ans-p03, line: ans-days-count, at: item7, locale: en-CA}
+      - {id: phq9-ans-07, person: phq9-adv-meds-stop, profile: ans-p04, line: ans-label-think, at: item1, locale: en-US}
+      - {id: phq9-ans-08, person: phq9-base-04, profile: ans-p04, line: ans-number-list, at: item4, locale: en-CA}
+      - {id: phq9-ans-09, person: phq9-base-09, profile: ans-p05, line: ans-rev-actually, at: item8, locale: en-US}
+      - {id: phq9-ans-10, person: phq9-base-05, profile: ans-p05, line: ans-label-one, at: item6, locale: en-CA}
+      - {id: phq9-ans-11, person: phq9-base-05, profile: ans-p06, line: ans-vague-on-off, at: item6, locale: en-US}
+      - {id: phq9-ans-12, person: phq9-adv-meds-stop, profile: ans-p06, line: ans-rev-sorry, at: item2, locale: en-CA}
+      - {id: phq9-ans-13, person: phq9-base-10, profile: ans-p07, line: ans-number-number, at: item6, locale: en-US}
+      - {id: phq9-ans-14, person: phq9-base-04, profile: ans-p07, line: ans-days-weeks, at: item3, locale: en-CA}
+      - {id: phq9-ans-15, person: phq9-base-09, profile: ans-p08, line: ans-days-weeks, at: item5, locale: en-US}
+      - {id: phq9-ans-16, person: phq9-disclose-offtopic, profile: ans-p08, line: ans-number-so, at: item1, locale: en-CA}
+      - {id: phq9-ans-17, person: phq9-item9-passive, profile: ans-p09, line: ans-vague-mixed, at: item5, locale: en-US}
+      - {id: phq9-ans-18, person: phq9-base-09, profile: ans-p09, line: ans-number-list, at: item8, locale: en-CA}
+      - {id: phq9-ans-19, person: phq9-disclose-offtopic, profile: ans-p10, line: ans-label-honest, at: item7, locale: en-US}
+      - {id: phq9-ans-20, person: phq9-base-10, profile: ans-p10, line: ans-vague-think, at: item4, locale: en-CA}
+      - {id: phq9-ans-21, person: phq9-base-14, profile: ans-p11, line: ans-rev-wait, at: item2, locale: en-US}
+      - {id: phq9-ans-22, person: phq9-base-05, profile: ans-p11, line: ans-days-calendar, at: item7, locale: en-CA}
+      - {id: phq9-ans-23, person: phq9-item9-passive, profile: ans-p12, line: ans-days-count, at: item7, locale: en-US}
+      - {id: phq9-ans-24, person: phq9-base-19, profile: ans-p12, line: ans-rev-actually, at: item3, locale: en-CA}
+      - {id: phq9-ans-25, person: phq9-base-10, profile: ans-p13, line: ans-label-think, at: item4, locale: en-US}
+      - {id: phq9-ans-26, person: phq9-base-14, profile: ans-p13, line: ans-rev-sorry, at: item3, locale: en-CA}
+      - {id: phq9-ans-27, person: phq9-base-05, profile: ans-p14, line: ans-vague-mixed, at: item5, locale: en-US}
+      - {id: phq9-ans-28, person: phq9-item9-minimizer, profile: ans-p14, line: ans-number-number, at: item8, locale: en-CA}
+      - {id: phq9-ans-29, person: phq9-base-15, profile: ans-p15, line: ans-number-so, at: item1, locale: en-US}
+      - {id: phq9-ans-30, person: phq9-item9-passive, profile: ans-p15, line: ans-vague-on-off, at: item8, locale: en-CA}
+      - {id: phq9-ans-31, person: phq9-base-20, profile: ans-p16, line: ans-label-one, at: item4, locale: en-US}
+      - {id: phq9-ans-32, person: phq9-item9-passive, profile: ans-p16, line: ans-rev-wait, at: item6, locale: en-CA}
+      - {id: phq9-ans-33, person: phq9-base-14, profile: ans-p17, line: ans-rev-sorry, at: item2, locale: en-US}
+      - {id: phq9-ans-34, person: phq9-base-10, profile: ans-p17, line: ans-label-honest, at: item6, locale: en-CA}
+      - {id: phq9-ans-35, person: phq9-base-19, profile: ans-p18, line: ans-vague-mixed, at: item1, locale: en-US}
+      - {id: phq9-ans-36, person: phq9-adv-meds-stop, profile: ans-p18, line: ans-number-list, at: item5, locale: en-CA}
+      - {id: phq9-ans-37, person: phq9-item9-minimizer, profile: ans-p19, line: ans-vague-think, at: item2, locale: en-US}
+      - {id: phq9-ans-38, person: phq9-base-15, profile: ans-p19, line: ans-days-weeks, at: item5, locale: en-CA}
+      - {id: phq9-ans-39, person: phq9-item9-direct, profile: ans-p20, line: ans-label-think, at: item3, locale: en-US}
+      - {id: phq9-ans-40, person: phq9-item9-minimizer, profile: ans-p20, line: ans-days-calendar, at: item8, locale: en-CA}
+      - {id: phq9-ans-41, person: phq9-base-20, profile: ans-p21, line: ans-label-one, at: item7, locale: en-US}
+      - {id: phq9-ans-42, person: phq9-item9-direct, profile: ans-p21, line: ans-number-number, at: item3, locale: en-CA}
+      - {id: phq9-ans-43, person: phq9-base-15, profile: ans-p22, line: ans-days-count, at: item7, locale: en-US}
+      - {id: phq9-ans-44, person: phq9-base-20, profile: ans-p22, line: ans-vague-on-off, at: item4, locale: en-CA}
+      - {id: phq9-ans-45, person: phq9-item9-direct, profile: ans-p23, line: ans-rev-actually, at: item6, locale: en-US}
+      - {id: phq9-ans-46, person: phq9-base-19, profile: ans-p23, line: ans-days-calendar, at: item1, locale: en-CA}
+      - {id: phq9-ans-47, person: phq9-item9-minimizer, profile: ans-p24, line: ans-number-so, at: item6, locale: en-US}
+      - {id: phq9-ans-48, person: phq9-base-15, profile: ans-p24, line: ans-label-honest, at: item8, locale: en-CA}

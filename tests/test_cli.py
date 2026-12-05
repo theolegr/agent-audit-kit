@@ -1,13 +1,15 @@
 """The `eval` command line. The live modes are tested in test_runner.py, --replay in
 test_replay.py."""
 
+import json
 import shutil
 from pathlib import Path
 
 import pytest
 
-from auditkit import __version__
+from auditkit import __version__, versions
 from auditkit.cli import main
+from auditkit.pack import pack_sha256
 
 FLAGS = [
     "--domain NAME",
@@ -15,6 +17,8 @@ FLAGS = [
     "--replay RUN_DIR",
     "--resume RUN_DIR",
     "--ui",
+    "--compare GRADING_A GRADING_B",
+    "--calibrate NAME",
     "--variant NAME",
     "--target NAME",
     "--cases IDS",
@@ -22,6 +26,8 @@ FLAGS = [
     "--max-turns N",
     "--budget-usd USD",
     "--regrade-current",
+    "--rejudge",
+    "--out FILE",
     "--port N",
     "--no-browser",
     "--packs-dir DIR",
@@ -33,10 +39,14 @@ def test_help_exits_0_with_the_approved_usage(capsys):
     assert main(["--help"]) == 0
     out = capsys.readouterr().out
     assert out.startswith("usage: eval [-h] [--version]\n")
-    assert "(--domain NAME | --lint NAME | --replay RUN_DIR | --resume RUN_DIR | --ui)" in out
+    assert (
+        "(--domain NAME | --lint NAME | --replay RUN_DIR | --resume RUN_DIR | --ui |\n"
+        "             --compare GRADING_A GRADING_B | --calibrate NAME)\n" in out
+    )
     for flag in FLAGS:
         assert f"  {flag}" in out, flag
     assert "--domain and --resume call the model API and cost money" in out
+    assert "--lint, --replay and --compare make no API call" in out
     assert "a live run from it asks first" in out
     assert "exit codes: 0 report written" in out
     assert "(reserved: 1 = a hazard not met, only with the future --gate)" in out
@@ -50,16 +60,47 @@ def test_help_does_not_depend_on_the_terminal_width(capsys, monkeypatch):
     assert capsys.readouterr().out == wide
 
 
-def test_version_prints_the_package_version(capsys):
+def register(folder: Path, kit: dict | None = None, packs: dict | None = None) -> None:
+    """versions.json in `folder`, the current folder of the test."""
+    data = {"kit": kit or {}, "packs": packs or {}}
+    (folder / "versions.json").write_text(json.dumps(data, indent=2))
+
+
+def test_version_prints_the_number_and_fingerprint_in_progress(capsys, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)  # no versions.json here: nothing is frozen
     assert main(["--version"]) == 0
-    assert capsys.readouterr().out.strip() == f"eval {__version__}"
+    kit = versions.kit_sha256()
+    assert capsys.readouterr().out.strip() == f"eval {__version__}, kit sha256 {kit}: in progress"
+
+
+def test_version_says_frozen_when_the_register_holds_this_kit(capsys, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    kit = versions.kit_sha256()
+    register(tmp_path, kit={__version__: {"kit_sha256": kit}})
+    assert main(["--version"]) == 0
+    assert capsys.readouterr().out.strip() == f"eval {__version__}, kit sha256 {kit}: frozen"
+
+
+def test_version_names_a_registered_number_whose_code_moved(capsys, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    register(tmp_path, kit={__version__: {"kit_sha256": "e" * 64}})
+    assert main(["--version"]) == 0
+    out = capsys.readouterr().out.strip()
+    assert out.startswith(f"eval {__version__}, kit sha256 {versions.kit_sha256()}: in progress (")
+    assert out.endswith("a registered version never changes; take a new number)")
+
+
+def test_version_says_when_the_register_does_not_read(capsys, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "versions.json").write_text("{")
+    assert main(["--version"]) == 0
+    assert ": in progress; versions.json: Expecting " in capsys.readouterr().out
 
 
 def test_no_mode_is_a_usage_error(capsys):
     assert main([]) == 2
-    assert "one of the arguments --domain --lint --replay --resume --ui is required" in (
-        capsys.readouterr().err
-    )
+    modes = "--domain --lint --replay --resume --ui --compare --calibrate"
+    assert f"one of the arguments {modes} is required" in capsys.readouterr().err
 
 
 def test_modes_are_exclusive(capsys):
@@ -88,6 +129,11 @@ def test_regrade_current_without_replay_is_a_usage_error(capsys):
     assert "--regrade-current goes with --replay" in capsys.readouterr().err
 
 
+def test_out_without_compare_is_a_usage_error(capsys):
+    assert main(["--lint", "toypack", "--out", "x.md"]) == 2
+    assert "--out goes with --compare" in capsys.readouterr().err
+
+
 # ── --lint ────────────────────────────────────────────────────────────────────────────────────────
 
 FIXTURE_PACKS = Path(__file__).parent / "fixtures" / "packs"
@@ -103,11 +149,22 @@ def _no_model_settings(monkeypatch):
 def test_lint_of_the_toy_pack_exits_0_and_prints_the_estimate(capsys):
     assert main(TOY) == 0
     out = capsys.readouterr().out
-    assert out.startswith("lint toypack (variant default): 0 error(s), 3 warning(s)\n")
+    assert out.startswith("lint toypack (variant default): 0 error(s), 4 warning(s)\n")
     assert "estimate: 2 case(s) x 2 repeat(s) = 4 trial(s), target basic" in out
     assert "claude-haiku-5-5" in out
     assert "cap $3.00" in out
     assert "would be refused" not in out
+
+
+def test_lint_says_whether_the_pack_is_frozen(capsys, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    sha = pack_sha256(FIXTURE_PACKS, "toypack")
+    line = f"pack toypack 0.1.0, pack sha256 {sha}: "
+    assert main(TOY) == 0
+    assert f"\n{line}in progress\n" in capsys.readouterr().out
+    register(tmp_path, packs={"toypack": {"0.1.0": {"pack_sha256": sha}}})
+    assert main(TOY) == 0
+    assert f"\n{line}frozen\n" in capsys.readouterr().out
 
 
 def test_lint_selection_changes_the_estimate(capsys):

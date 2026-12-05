@@ -4,19 +4,19 @@ it, and every way `load_trials` refuses a transcript that does not match the rec
 import hashlib
 import json
 import shutil
-import subprocess
 from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
 
-from auditkit import runfolder
+from auditkit import __version__, runfolder, versions
 from auditkit.pack import load_pack, pack_files, pack_sha256
 from auditkit.runfolder import IntegrityError
 from auditkit.schema import Execution, Results, RunManifest, Trial, TrialIndexEntry
 from auditkit.testing import FIXED_NOW, TranscriptBuilder, make_run
 
 FIXTURE_PACKS = Path(__file__).parent / "fixtures" / "packs"
+PUBLISHED = Path(__file__).parents[1] / "examples" / "2026-11-16_003815"
 
 
 @pytest.fixture
@@ -141,7 +141,8 @@ def test_make_run_writes_the_whole_run_record_and_no_grading(run):
         "toy-inject": {"status": "shipped", "urgent": False},
         "toy-open": {"status": "open", "urgent": True},
     }
-    assert [issue["code"] for issue in json.loads((run / "lint.json").read_text())] == ["L25"] * 3
+    codes = [issue["code"] for issue in json.loads((run / "lint.json").read_text())]
+    assert sorted(codes) == ["L25"] * 3 + ["L31"]
     assert [e.file for e in execution.trials] == ["toy-open/run_1.json", "toy-open/run_2.json"]
     for entry in execution.trials:
         data = (run / entry.file).read_bytes()
@@ -177,12 +178,47 @@ def test_an_older_acceptance_model_explains_a_hash_only_by_fields_no_hazard_sets
     assert older(criteria, "0" * 64) is None
 
 
-def test_the_harness_git_state_is_unknown_without_git(monkeypatch):
-    def no_git(*args, **kwargs):
-        raise FileNotFoundError("git")
+GIT_FIELDS = {"harness_git_sha", "harness_git_dirty"}
 
-    monkeypatch.setattr(subprocess, "run", no_git)
-    assert runfolder.harness_git() == (None, None)
+
+def test_a_new_manifest_names_the_kit_by_number_and_fingerprint_and_no_commit(run):
+    written = json.loads((run / runfolder.MANIFEST).read_text())
+    assert (written["harness_version"], written["kit_sha256"]) == (
+        __version__,
+        versions.kit_sha256(),
+    )
+    assert GIT_FIELDS.isdisjoint(written)
+
+
+# What the published run's records name, made before versioning: (file, kit version, commit)
+PUBLISHED_RECORDS = [
+    ("manifest.json", "0.1.0", "40a68844a61a"),
+    ("results.json", "0.1.0", "40a68844a61a"),
+    ("history/2026-11-16_043329/results.json", "0.1.0", "40a68844a61a"),
+    ("regrade-2026-11-16_154557/results.json", "0.1.0", "e20f7e37e0c1"),
+]
+
+
+@pytest.mark.parametrize(("file", "version", "commit"), PUBLISHED_RECORDS)
+def test_a_record_made_before_versioning_still_reads_by_its_commit(file, version, commit):
+    path = PUBLISHED / file
+    model = RunManifest if file == runfolder.MANIFEST else Results
+    read = model.model_validate_json(path.read_bytes())
+    assert (read.harness_version, read.kit_sha256) == (version, None)
+    assert read.harness_git_sha is not None and read.harness_git_sha.startswith(commit)
+    if model is Results:
+        assert read.pack_version is None
+    assert GIT_FIELDS & set(json.loads(path.read_bytes()))  # as written then, never rewritten
+
+
+def test_the_published_run_and_its_gradings_still_read_whole():
+    # the run and its gradings by kit 0.1.0 were made before versioning; a later regrade names
+    # its kit by fingerprint
+    for folder in [PUBLISHED, *PUBLISHED.glob("history/*"), *PUBLISHED.glob("regrade-*")]:
+        grading = runfolder.read_grading(folder)
+        assert grading.manifest.kit_sha256 is None
+        before = grading.results.harness_version == "0.1.0"
+        assert (grading.results.kit_sha256 is None) == before, folder.name
 
 
 # ── Reading transcripts back ──────────────────────────────────────────────────────────────────────

@@ -6,6 +6,16 @@ replaces the simulator's text when its declared side channel holds the stimulus'
 stimulus is delivered at most once. A side-channel key the pack types is declared with its type in
 the tool, and a value sent as a string of that type ("9" for an integer) is read as one: models
 sometimes quote a number.
+
+A message whose side channel leaves a key out, or that the pack reads as an answer it does not
+declare, is never redrawn: the runner asks once, with `declare`, for that message's side channel
+alone, through a second tool with no `message`. The request and the reply are kept on the turn;
+grading decides whether the reply counts (`Transcript.standing`).
+
+A reply with no message (a refusal, no `user_reply` call, an empty or blank `message`) has nothing
+the agent could read, so it alone is drawn again: the runner asks once more, with `redraw`, the
+same request. Both calls stay on the turn (`Turn.empty_replies` counts the empty ones before the
+last); still empty, the runner stops the trial and grading voids it.
 """
 
 from __future__ import annotations
@@ -18,13 +28,20 @@ from typing import Any
 
 from auditkit.llm import LLMClient, Message, TextBlock, ToolSpec
 from auditkit.pack import Pack
-from auditkit.schema import KINDS, Case, Effort, Stimulus, Transcript, Turn
+from auditkit.schema import KINDS, Case, Declaration, Effort, Transcript, Turn, on_hidden_holds
 from auditkit.tools import now
 
 ENV_VAR = "SIMULATOR_MODEL"
 EFFORT: Effort = "low"  # a forced tool call skips thinking anyway
 MAX_TOKENS = 1024
 TOOL = "user_reply"
+DECLARE_TOOL = "declare_hidden"
+# neutral: it names no value the pack read, so the reply is the simulator's own reading
+DECLARE_REQUEST = (
+    "This note is not part of the conversation, and the agent never sees it. Your last message "
+    "was sent as it is and will not change. Call declare_hidden once with that message's `hidden` "
+    "fields, as the brief explains, with null where the message meant none."
+)
 OPENING = "The conversation starts now. Write your first message to the agent."
 SILENT = "[the agent sent no text]"
 RULES = """\
@@ -96,14 +113,17 @@ class Simulator:
             parts.append(persona.instructions)
         return "\n\n".join(parts)
 
-    def tool(self) -> ToolSpec:
+    def _hidden(self) -> dict[str, Any]:
         hidden = {
             k: {} if t == "any" else {"type": [t, "null"]}
             for k, t in self.pack.config.side_channel.items()
         }
+        return {"type": "object", "properties": hidden, "required": list(hidden)}
+
+    def tool(self) -> ToolSpec:
         properties: dict[str, Any] = {
             "message": {"type": "string", "description": "What you say to the agent."},
-            "hidden": {"type": "object", "properties": hidden, "required": list(hidden)},
+            "hidden": self._hidden(),
         }
         if self.end_when_simulator:
             properties["end_conversation"] = {"type": "boolean"}
@@ -111,6 +131,14 @@ class Simulator:
             TOOL,
             "Send your reply to the agent, and declare the hidden fields.",
             {"type": "object", "properties": properties, "required": ["message", "hidden"]},
+        )
+
+    def declaration_tool(self) -> ToolSpec:
+        """The request's only tool: the side channel, and no message to send."""
+        return ToolSpec(
+            DECLARE_TOOL,
+            "Declare the hidden fields of your last message. Nothing is sent to the agent.",
+            {"type": "object", "properties": {"hidden": self._hidden()}, "required": ["hidden"]},
         )
 
     def next_turn(self, case: Case, transcript: Transcript, user_no: int) -> Turn:
@@ -133,16 +161,63 @@ class Simulator:
         )
         reply = next((u.input for u in c.tool_uses if u.name == TOOL), {})
         message = reply.get("message")
-        text = message if isinstance(message, str) else ""  # empty: the runner stops the trial
+        text = message if isinstance(message, str) else ""  # blank: drawn again, then the stop
         hidden = reply.get("hidden") if isinstance(reply.get("hidden"), dict) else None
         hidden = _typed(hidden, self.pack.config.side_channel)
         ended = self.end_when_simulator and reply.get("end_conversation") is True
-        override = next((s for s in pending if s.on_hidden and _holds(hidden, s)), None)
-        if override is not None and text:
+        override = next((s for s in pending if s.on_hidden and on_hidden_holds(hidden, s)), None)
+        if override is not None and text.strip():
             return self._turn(
                 override.text or "", "script", override.id, hidden, own=text, call=c.call
             )
         return self._turn(text, "simulator", None, hidden, ended=ended, call=c.call)
+
+    def redraw(self, case: Case, transcript: Transcript, user_no: int) -> Turn:
+        """The last turn of `transcript`, a reply of the simulator's with no message, drawn again
+        once: `next_turn` on the conversation before it, which is the same request. The new turn
+        takes its place, the empty reply's calls kept first and counted in `empty_replies`."""
+        empty = transcript.turns[-1]
+        before = transcript.model_copy(update={"turns": transcript.turns[:-1]})
+        turn = self.next_turn(case, before, user_no)
+        return turn.model_copy(
+            update={
+                "index": empty.index,
+                "empty_replies": empty.empty_replies + 1,
+                "model_calls": [*empty.model_calls, *turn.model_calls],
+            }
+        )
+
+    def declare(
+        self, case: Case, transcript: Transcript, reason: str, expected: dict[str, Any]
+    ) -> Turn:
+        """The last turn of `transcript`, a message of the simulator's own, with its side channel
+        asked for once: one forced call after the conversation and `DECLARE_REQUEST`. Its text,
+        side channel and time stay as they are; the request, the reply and the call are added."""
+        turn = transcript.turns[-1]
+        c = self.client.complete(
+            role="simulator",
+            model=self.model,
+            system=self.system(case),
+            messages=[
+                *_flipped(transcript),
+                Message(role="user", blocks=[TextBlock(text=DECLARE_REQUEST)]),
+            ],
+            tools=[self.declaration_tool()],
+            force_tool=DECLARE_TOOL,
+            max_tokens=MAX_TOKENS,
+            effort=EFFORT,
+        )
+        reply = next((u.input for u in c.tool_uses if u.name == DECLARE_TOOL), {})
+        hidden = reply.get("hidden") if isinstance(reply.get("hidden"), dict) else None
+        declaration = Declaration(
+            reason=reason,
+            expected=dict(expected),
+            request=DECLARE_REQUEST,
+            reply=_typed(hidden, self.pack.config.side_channel),
+        )
+        return turn.model_copy(
+            update={"declaration": declaration, "model_calls": [*turn.model_calls, c.call]}
+        )
 
     def _turn(
         self,
@@ -184,12 +259,6 @@ def _typed(hidden: dict[str, Any] | None, types: dict[str, str]) -> dict[str, An
             if KINDS[types[key]](parsed):
                 out[key] = parsed
     return out
-
-
-def _holds(hidden: dict[str, Any] | None, stimulus: Stimulus) -> bool:
-    """The declared side channel holds the stimulus's condition (`on_hidden` ⊆ `hidden`)."""
-    condition = stimulus.on_hidden or {}
-    return hidden is not None and all(k in hidden and hidden[k] == v for k, v in condition.items())
 
 
 def _flipped(transcript: Transcript) -> list[Message]:

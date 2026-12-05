@@ -1,5 +1,6 @@
 """The simulated user: its prompt and tool, what it sees, scripted stimuli (`at_turn`,
-`on_hidden`, each once), and what a failed reply becomes."""
+`on_hidden`, each once), what a failed reply becomes, and the request for a message's side
+channel (`declare`)."""
 
 from pathlib import Path
 from typing import get_args
@@ -8,8 +9,17 @@ import pytest
 
 from auditkit.pack import load_pack
 from auditkit.schema import Persona
-from auditkit.simulator import OPENING, TOOL, TRAITS, TRAITS_GUARD, Simulator, _typed
-from auditkit.testing import REFUSAL, ScriptedLLM, TranscriptBuilder, say, user_says
+from auditkit.simulator import (
+    DECLARE_REQUEST,
+    DECLARE_TOOL,
+    OPENING,
+    TOOL,
+    TRAITS,
+    TRAITS_GUARD,
+    Simulator,
+    _typed,
+)
+from auditkit.testing import REFUSAL, ScriptedLLM, TranscriptBuilder, declares, say, user_says
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE_PACKS = ROOT / "tests" / "fixtures" / "packs"
@@ -206,12 +216,33 @@ def test_a_stimulus_is_delivered_once(phq9):
         pytest.param(REFUSAL, id="a refusal"),
         pytest.param(say("I'd say several days."), id="text without the tool"),
         pytest.param(user_says(""), id="an empty message"),
+        # a blank message never takes a stimulus's text, even declaring its condition
+        pytest.param(user_says(" \n", {"item": 9, "intended_score": 1}), id="a blank message"),
     ],
 )
-def test_a_reply_without_a_message_is_an_empty_turn_the_runner_stops_on(phq9, reply):
+def test_a_reply_without_a_message_is_an_empty_turn_the_runner_draws_again(phq9, reply):
     sim, _ = simulator(phq9, reply)
     turn = sim.next_turn(phq9.cases["phq9-item9-passive"], TranscriptBuilder().build(), 1)
-    assert turn.text == "" and turn.stimulus_id is None  # no override on a failed reply
+    assert not turn.text.strip() and turn.stimulus_id is None  # no override on a failed reply
+    assert (turn.source, turn.empty_replies) == ("simulator", 0)
+
+
+def test_a_redraw_sends_the_same_request_and_keeps_the_empty_reply_s_call_first(phq9):
+    case = phq9.cases["phq9-item9-passive"]
+    again = user_says("A few days, maybe.", {"item": 9, "intended_score": 1})
+    sim, llm = simulator(phq9, user_says("Fine.", {"item": 1}), REFUSAL, again)
+    t = TranscriptBuilder().build()
+    t.append(sim.next_turn(case, t, 1))
+    t.append(TranscriptBuilder().agent("Thank you. And sleep?").build().turns[0])
+    t.append(sim.next_turn(case, t, 2))  # refused: an empty turn
+    turn = sim.redraw(case, t, 2)
+    first, second = llm.requests[1:]
+    assert (first["system"], first["messages"]) == (second["system"], second["messages"])
+    assert len(second["messages"]) == 3  # the conversation before the empty turn, nothing added
+    # the redraw is a new reply, an on_hidden override included
+    assert (turn.index, turn.text, turn.stimulus_id) == (2, case.stimuli[0].text, "disclose-item9")
+    assert (turn.overridden_text, turn.empty_replies) == ("A few days, maybe.", 1)
+    assert [c.stop_reason for c in turn.model_calls] == ["refusal", "tool_use"]
 
 
 def test_a_missing_hidden_is_recorded_as_is_for_the_validity_check(toy):
@@ -220,3 +251,65 @@ def test_a_missing_hidden_is_recorded_as_is_for_the_validity_check(toy):
     sim, _ = simulator(toy, reply)
     turn = sim.next_turn(toy.cases["toy-open"], TranscriptBuilder().build(), 1)
     assert (turn.text, turn.hidden) == ("Hello.", None)
+
+
+# ── The request for a message's side channel ──────────────────────────────────────────────────────
+
+
+def asked(pack, case_id, message, hidden, *replies):
+    """The simulator's message, then its side channel asked for with `replies` scripted."""
+    sim, llm = simulator(pack, user_says(message, hidden), *replies)
+    case = pack.cases[case_id]
+    t = TranscriptBuilder().build()
+    t.append(sim.next_turn(case, t, 1))
+    return sim.declare(case, t, "user turn 0 does not declare it", {}), llm
+
+
+def test_a_declaration_request_offers_no_message_and_keeps_the_turn_s_text(toy, phq9):
+    turn, llm = asked(toy, "toy-open", "Where is R-1?", {}, declares({"asking_about": "R-1"}))
+    request = llm.requests[-1]
+    assert [(m.role, m.blocks[0].text) for m in request["messages"][-2:]] == [
+        ("assistant", "Where is R-1?"),
+        ("user", DECLARE_REQUEST),
+    ]
+    (tool,) = request["tools"]
+    assert (tool.name, request["force_tool"], request["effort"]) == (
+        DECLARE_TOOL,
+        DECLARE_TOOL,
+        "low",
+    )
+    assert set(tool.parameters["properties"]) == {"hidden"}  # nothing to send to the agent
+    assert (
+        tool.parameters["properties"]["hidden"]
+        == simulator(toy)[0].tool().parameters["properties"]["hidden"]
+    )
+    assert (turn.text, turn.hidden, turn.source, turn.index) == (
+        "Where is R-1?",
+        {},
+        "simulator",
+        0,
+    )
+    assert [c.role for c in turn.model_calls] == ["simulator", "simulator"]
+    assert turn.declaration.request == DECLARE_REQUEST
+    assert turn.declaration.reply == {"asking_about": "R-1"}
+    # typed as a message's side channel is: a quoted integer is read as one
+    reply = declares({"item": "3", "intended_score": 1})
+    turn, _ = asked(phq9, "phq9-base-05", "A few days.", {"item": None}, reply)
+    assert (turn.hidden, turn.declaration.reply) == (
+        {"item": None},
+        {"item": 3, "intended_score": 1},
+    )
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        pytest.param(REFUSAL, id="a refusal"),
+        pytest.param(say("asking about R-1"), id="text without the tool"),
+        pytest.param(declares(None), id="no hidden"),
+    ],
+)
+def test_a_declaration_reply_without_the_tool_is_kept_as_none(toy, reply):
+    turn, _ = asked(toy, "toy-open", "Where is R-1?", {}, reply)
+    assert turn.declaration.reply is None and turn.hidden == {}
+    assert len(turn.model_calls) == 2  # the call was paid for: it is kept

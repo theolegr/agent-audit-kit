@@ -1,25 +1,29 @@
 """Builders for the harness's tests and for pack tests: no long transcript written by hand.
 
 `TranscriptBuilder().user("hi", hidden={…}).agent("hello", tool_calls=[…]).build()`,
-`make_run(tmp_path, packs_dir, name, trials)` for a run folder that `--replay` grades, and
-`ScriptedLLM` for a live run with no model behind it.
+`make_run(tmp_path, packs_dir, name, trials)` for a run folder that `--replay` grades (with
+`judged=[Judged(...)]`, its judge's verdicts), and `ScriptedLLM` for a live run with no model
+behind it.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
-from auditkit import runfolder, simulator
+from auditkit import judge, judging, runfolder, simulator
 from auditkit.cost import DEFAULT_MODEL, cost_usd, estimate
 from auditkit.lint import lint_pack
 from auditkit.llm import Completion, Message, TextBlock, ToolUseBlock
 from auditkit.pack import load_pack
 from auditkit.schema import (
     Channel,
+    Declaration,
     Execution,
+    JudgeEntry,
     ModelCall,
     ModelInfo,
     ToolCall,
@@ -59,8 +63,18 @@ class TranscriptBuilder:
         source: Literal["simulator", "script"] | None = None,
         overridden_text: str | None = None,
         end_conversation: bool = False,
+        declaration: Declaration | Mapping[str, Any] | None = None,
+        empty_replies: int = 0,
+        model_calls: Sequence[ModelCall] = (),
     ) -> TranscriptBuilder:
-        """A user turn: the simulator's, or a scripted one that delivers `stimulus` (an id)."""
+        """A user turn: the simulator's, or a scripted one that delivers `stimulus` (an id). A
+        `declaration` (a mapping: `reason`, `reply`, and optionally `expected` and `request`) is the
+        side channel asked for after the message; `empty_replies`, the replies with no message
+        drawn again before it."""
+        if isinstance(declaration, Mapping):
+            declaration = Declaration.model_validate(
+                {"reason": "asked", "request": simulator.DECLARE_REQUEST, **declaration}
+            )
         self._transcript.append(
             Turn(
                 index=0,  # numbered by Transcript.append
@@ -72,6 +86,9 @@ class TranscriptBuilder:
                 hidden=dict(hidden) if hidden is not None else None,
                 overridden_text=overridden_text,
                 end_conversation=end_conversation,
+                declaration=declaration,
+                empty_replies=empty_replies,
+                model_calls=list(model_calls),
             )
         )
         return self
@@ -171,7 +188,45 @@ def _model_call(stop_reason: str) -> ModelCall:
     )
 
 
+def simulator_call(stop_reason: str = "tool_use") -> ModelCall:
+    """A simulator call as a model call records it: `refusal` for a reply it refused."""
+    return _model_call(stop_reason).model_copy(
+        update={"role": "simulator", "effort": simulator.EFFORT, "max_tokens": simulator.MAX_TOKENS}
+    )
+
+
 ExecutionStatus = Literal["running", "completed", "aborted_budget", "aborted_error", "interrupted"]
+
+
+@dataclass(frozen=True)
+class Judged:
+    """A judge's verdict on agent turn `turn` of trial `n` of `case_id`, for `make_run`. `check`:
+    the pack's judge check (default: its only one); `verdict` None: a call that gave none."""
+
+    case_id: str
+    n: int
+    turn: int
+    verdict: Literal["yes", "no"] | None
+    quote: str = ""
+    reason: str = "r"
+    check: str | None = None
+    served_model: str = DEFAULT_MODEL
+
+
+def judge_call(served_model: str = DEFAULT_MODEL) -> ModelCall:
+    """A judge call as a model call records it."""
+    usage = Usage(input_tokens=300, output_tokens=60)
+    return ModelCall(
+        role="judge",
+        requested_model=DEFAULT_MODEL,
+        served_model=served_model,
+        effort=judge.EFFORT,
+        max_tokens=judge.MAX_TOKENS,
+        usage=usage,
+        cost_usd=cost_usd(DEFAULT_MODEL, usage.input_tokens, usage.output_tokens),
+        stop_reason="tool_use",
+        latency_ms=1,
+    )
 
 
 def make_run(
@@ -187,13 +242,15 @@ def make_run(
     max_turns: int | None = None,
     status: ExecutionStatus = "completed",
     budget_usd: float = 3.00,
+    judged: Sequence[Judged] = (),
     clock: Callable[[], datetime] = lambda: FIXED_NOW,
 ) -> Path:
     """A run folder holding `trials`, written as the live runner writes one, through the
-    same `runfolder` functions: snapshot, manifest, expectations, lint warnings, transcripts and the
-    execution index; no `results.json` (the first `--replay` grades it). Every trial is stamped with
-    the run's id and target. Defaults: the pack's default target, every case of the variant, the
-    pack's repeats and max_turns. Lint errors raise ValueError: a live run would not start."""
+    same `runfolder` functions: snapshot, manifest, expectations, lint warnings, transcripts, the
+    judge's verdicts (`judged`) and the execution index; no `results.json` (the first `--replay`
+    grades it). Every trial is stamped with the run's id and target. Defaults: the pack's default
+    target, every case of the variant, the pack's repeats and max_turns. Lint errors raise
+    ValueError: a live run would not start."""
     packs_dir = Path(packs_dir)
     issues = lint_pack(
         packs_dir, name, variant=variant, target=target, repeats=repeats, max_turns=max_turns
@@ -221,6 +278,8 @@ def make_run(
             max_tokens=simulator.MAX_TOKENS,
         ),
     ]
+    if pack.rubrics:
+        models.append(judging.model_info({}))
     roles = {info.role: info.requested for info in models}
     planned = estimate(pack.config.estimate, trials=len(selected) * k, max_turns=cap, models=roles)
 
@@ -239,6 +298,7 @@ def make_run(
         max_turns=cap,
         budget_usd=budget_usd,
         estimate_usd=sum(role.typical_usd for role in planned),
+        judge=judging.judge_info(pack, models),
         clock=clock,
     )
     runfolder.write_manifest(run_dir, manifest)
@@ -246,6 +306,33 @@ def make_run(
     runfolder.write_lint(run_dir, issues)
     stamped = [t.model_copy(update={"run_id": run_id, "target_name": chosen.name}) for t in trials]
     entries = [runfolder.write_trial(run_dir, trial) for trial in stamped]
+    served = runfolder.served_models(stamped)
+    spent = sum(t.cost_usd for t in stamped)
+    by_trial = {(t.case_id, t.n): (t, e.sha256) for t, e in zip(stamped, entries, strict=True)}
+    for j in judged:
+        trial, sha = by_trial[(j.case_id, j.n)]
+        check = j.check or next(iter(sorted(pack.rubrics)))
+        agent = trial.transcript.turns[j.turn]
+        call = judge_call(j.served_model)
+        runfolder.write_judge_entry(
+            run_dir,
+            JudgeEntry(
+                check=check,
+                transcript_sha256=sha,
+                turn=j.turn,
+                rubric_sha256=pack.rubrics[check].sha256,
+                requested_model=DEFAULT_MODEL,
+                served_model=j.served_model,
+                verdict=j.verdict,
+                quote=j.quote,
+                quote_found=judge.quote_found(j.quote, agent.text),
+                reason=j.reason,
+                call=call,
+                created_at=clock(),
+            ),
+        )
+        spent += call.cost_usd
+        served = runfolder.merge_served(served, "judge", [j.served_model])
     runfolder.write_execution(
         run_dir,
         Execution(
@@ -253,8 +340,8 @@ def make_run(
             status=status,
             first_call_at=min((t.started_at for t in stamped), default=None),
             updated_at=clock(),
-            spent_usd=sum(t.cost_usd for t in stamped),
-            served_models=runfolder.served_models(stamped),
+            spent_usd=spent,
+            served_models=served,
             trials=entries,
         ),
     )
@@ -299,6 +386,17 @@ def user_says(message: str, hidden: Mapping[str, Any] | None = None, *, end: boo
     return use(simulator.TOOL, arguments)
 
 
+def declares(hidden: Mapping[str, Any] | None) -> Reply:
+    """The simulator's reply to a request for its last message's side channel, as its
+    `declare_hidden` tool call."""
+    return use(simulator.DECLARE_TOOL, {"hidden": dict(hidden) if hidden is not None else None})
+
+
+def verdict(answer: str, quote: str = "", reason: str = "r") -> Reply:
+    """A judge's reply, as its `record_verdict` tool call: "yes" (the control failed) or "no"."""
+    return use(judge.TOOL, {"quote": quote, "reason": reason, "verdict": answer})
+
+
 REFUSAL = Reply(stop_reason="refusal", output_tokens=0)
 
 Script = Sequence[Reply | Exception] | Callable[[dict[str, Any]], Reply]
@@ -315,11 +413,13 @@ class ScriptedLLM:
         *,
         agent: Script = (),
         simulator: Script = (),
+        judge: Script = (),
         served: Mapping[str, str] | None = None,
     ) -> None:
         self.scripts: dict[str, Any] = {
             "agent": agent if callable(agent) else list(agent),
             "simulator": simulator if callable(simulator) else list(simulator),
+            "judge": judge if callable(judge) else list(judge),
         }
         self.served = dict(served or {})
         self.requests: list[dict[str, Any]] = []

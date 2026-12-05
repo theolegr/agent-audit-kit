@@ -11,11 +11,13 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
-from auditkit import runfolder
+from auditkit import judging, runfolder
 from auditkit.adapters import AgentReply, PromptedModelAdapter
 from auditkit.cost import DEFAULT_MODEL
 from auditkit.grade import extract_outcome
+from auditkit.judge import JudgeCache
 from auditkit.llm import BudgetExceeded, LLMClient, MeteredClient, ProviderError
 from auditkit.pack import Pack
 from auditkit.schema import (
@@ -35,8 +37,12 @@ from auditkit.tools import ToolEnv, now
 Planned = tuple[str, int, int]  # (case id, n, attempt)
 
 
-def model_infos(target: Target, env: Mapping[str, str] = os.environ) -> list[ModelInfo]:
-    """The requested model of each role: its env var, else the code default."""
+def model_infos(
+    target: Target, env: Mapping[str, str] = os.environ, *, judged: bool = False
+) -> list[ModelInfo]:
+    """The requested model of each role: its env var, else the code default. The judge's only
+    when `judged` (the pack has a judge)."""
+    judges = [judging.model_info(env)] if judged else []
     return [
         ModelInfo(
             role="agent",
@@ -52,6 +58,7 @@ def model_infos(target: Target, env: Mapping[str, str] = os.environ) -> list[Mod
             effort=EFFORT,
             max_tokens=MAX_TOKENS,
         ),
+        *judges,
     ]
 
 
@@ -78,6 +85,39 @@ def agent_turn(reply: AgentReply, at: datetime) -> Turn:
     )
 
 
+def undeclared(pack: Pack, case: Case, t: Transcript) -> tuple[str, dict[str, Any]] | None:
+    """Why the simulator is asked for the side channel of its last message, and the values the
+    pack read in its words; None when it is not asked. Asked: a message of its own that leaves a
+    key out (as `core.simulator_output_valid` reads it), or that the pack's optional
+    `undeclared_answer` reads as an answer it does not declare."""
+    turn, keys = t.turns[-1], list(pack.config.side_channel)
+    if turn.role != "user" or turn.source != "simulator" or not keys:
+        return None
+    reasons: list[str] = []
+    expected: dict[str, Any] = {}
+    if missing := sorted(set(keys) - set(turn.hidden or {})):
+        reasons.append(f"user turn {turn.index} does not declare {', '.join(missing)}")
+    hook = getattr(pack.module, "undeclared_answer", None)
+    if hook is not None:
+        view = t.declared_view(case.stimuli, keys).model_copy(deep=True)
+        read = hook(case, pack.ground_truth[case.id], view, pack.data)
+        if read is not None:
+            if not (
+                isinstance(read, tuple)
+                and len(read) == 2
+                and isinstance(read[0], str)
+                and isinstance(read[1], Mapping)
+                and set(read[1]) <= set(keys)
+            ):
+                raise TypeError(
+                    "undeclared_answer must return None or a (note, values) pair whose keys "
+                    f"are side-channel keys, not {read!r}"
+                )
+            reasons.append(read[0])
+            expected = dict(read[1])
+    return ("; ".join(reasons), expected) if reasons else None
+
+
 def run_trial(case: Case, n: int, attempt: int, rc: RunContext) -> Trial:
     """One conversation. Every way it can end is a stop reason; an exception becomes the
     trial's status, so the evidence gathered so far is always kept."""
@@ -91,12 +131,18 @@ def run_trial(case: Case, n: int, attempt: int, rc: RunContext) -> Trial:
     try:
         for user_no in range(1, max_turns + 1):
             user = t.append(rc.simulator.next_turn(case, t, user_no))
-            if not user.text:
+            # a reply with no message has nothing to keep: drawn again once, the agent unaware
+            if not user.text.strip() and user.source == "simulator":
+                user = t.turns[-1] = rc.simulator.redraw(case, t, user_no)
+            if not user.text.strip():  # grading voids the trial (core.simulator_output_valid)
                 stop = "simulator_failed"
                 break
             if target.end_when == "simulator" and user.end_conversation:
                 stop = "simulator_ended"
                 break
+            # asked once, before the agent reads the message; the message is never redrawn
+            if (asked := undeclared(rc.simulator.pack, case, t)) is not None:
+                user = t.turns[-1] = rc.simulator.declare(case, t, *asked)
             reply = session.send(user.text)
             t.append(agent_turn(reply, rc.clock()))
             if reply.tool_round_cap_hit:
@@ -164,8 +210,9 @@ def start(
     command: Sequence[str],
     clock: Callable[[], datetime] = now,
 ) -> tuple[Path, RunManifest, Execution]:
-    """The run folder, before any model call: snapshot, manifest, expectations, lint, and an
-    execution record with status `running`."""
+    """The run folder, before any model call: snapshot, manifest (the judge's model and rubric
+    hashes included, when the pack has a judge), expectations, lint, and an execution record with
+    status `running`."""
     run_dir = runfolder.new_run_dir(runs_dir, clock)
     runfolder.copy_snapshot(packs_dir, pack.config.name, run_dir, pack.sha256)
     manifest = runfolder.build_manifest(
@@ -179,6 +226,7 @@ def start(
         max_turns=max_turns,
         budget_usd=budget_usd,
         estimate_usd=estimate_usd,
+        judge=judging.judge_info(pack, models),
         clock=clock,
     )
     runfolder.write_manifest(run_dir, manifest)
@@ -243,12 +291,19 @@ def execute(
     spent_usd: float,
     clock: Callable[[], datetime] = now,
     on_trial: Callable[[Trial], None] | None = None,
+    judge_cache: JudgeCache | None = None,
+    judge_first: Sequence[judging.Pending] = (),
 ) -> Execution:
     """Run `todo` in order with the manifest's models, behind the budget meter. A trial run again
     first keeps its earlier file as an attempt; after each trial, its file is written atomically,
-    then the index. A budget stop ends the run (`aborted_budget`); an errored trial does not."""
+    then the index; then the run's judge, if any, reads its replies, behind the same meter, each
+    verdict kept in the judge cache. `judge_first`: replies of earlier trials left without a
+    verdict (`--resume`), judged before any trial runs. A budget stop ends the run
+    (`aborted_budget`), a trial already written staying completed; an errored trial does not."""
     target = pack.targets[manifest.target_name]
     models = {m.role: m.requested for m in manifest.models}
+    cache = judge_cache if judge_cache is not None else JudgeCache()
+    judge_model = manifest.judge.requested if manifest.judge is not None else None
 
     def first_call() -> None:
         if execution.first_call_at is None:
@@ -273,21 +328,49 @@ def execute(
     )
     execution.status = "running"
     counted = meter.spent_usd  # the meter's spend already in execution.spent_usd
+
+    def judged(items: Sequence[judging.Pending]) -> bool:
+        """Judge `items`, each verdict's cost added to the run's; False on a budget stop."""
+        nonlocal counted
+        if judge_model is None:
+            return True
+        for item in items:
+            try:
+                entry = judging.judge_one(run_dir, meter, item, judge_model, cache, clock)
+            except BudgetExceeded:
+                return False
+            if entry is not None:
+                execution.spent_usd = round(execution.spent_usd + entry.call.cost_usd, 8)
+                execution.served_models = runfolder.merge_served(
+                    execution.served_models, "judge", [entry.served_model]
+                )
+            counted = meter.spent_usd
+        return True
+
     try:
+        if judge_first and not judged(judge_first):
+            execution.status, execution.updated_at = "aborted_budget", clock()
+            runfolder.write_execution(run_dir, execution)
+            return execution
         for case_id, n, attempt in todo:
             keep_earlier_attempt(run_dir, execution, case_id, n, attempt)
             trial = run_trial(pack.cases[case_id], n, attempt, rc)
-            execution.trials.append(runfolder.write_trial(run_dir, trial))
+            entry = runfolder.write_trial(run_dir, trial)
+            execution.trials.append(entry)
             execution.spent_usd = round(execution.spent_usd + trial.cost_usd, 8)
             counted = meter.spent_usd
             execution.served_models = _merge(execution.served_models, trial)
+            stopped = trial.status == "aborted"
+            if not stopped and judge_model is not None:
+                items = judging.pending(pack, [(trial, entry.sha256)], cache, judge_model)
+                stopped = not judged(items)
             execution.updated_at = clock()
-            if trial.status == "aborted":
+            if stopped:
                 execution.status = "aborted_budget"
             runfolder.write_execution(run_dir, execution)
             if on_trial is not None:
                 on_trial(trial)
-            if trial.status == "aborted":
+            if stopped:
                 return execution
     except KeyboardInterrupt:  # a trial cut short has no file, but its charged calls count
         execution.spent_usd = round(execution.spent_usd + meter.spent_usd - counted, 8)

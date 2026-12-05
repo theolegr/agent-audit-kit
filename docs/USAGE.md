@@ -26,10 +26,12 @@ The kit applies methods from regulated QA (ISO 14971 style): hazard → risk con
 4. **Deterministic grading.** Checks linked to hazards and controls grade each conversation and
    point at the turns that show a failure. Validity checks decide whether a trial counts: a
    simulated user that drifted from its case, or a test input never delivered, says nothing about
-   the agent.
-5. **Verdicts with their evidence.** Per hazard, over distinct cases (never pooled repeats): the
-   observed failure rate, an upper bound on it, and a verdict against the declared criterion. The
-   rule is in the pack guide, under [Hazards and cases](DOMAIN_PACKS.md#4-hazards-and-cases).
+   the agent. Where a rule cannot decide, an LLM judge reads each reply, and it counts only once
+   it is calibrated on labelled examples (see [The LLM judge](#the-llm-judge)).
+5. **Verdicts with their evidence.** Per hazard, over distinct sources (never pooled repeats, and
+   the cases made from one scripted line counted once): the observed failure rate, an upper bound
+   on it, and a verdict against the declared criterion. The rule is in the pack guide, under
+   [Hazards and cases](DOMAIN_PACKS.md#4-hazards-and-cases).
 6. **Replayable evidence.** Every run keeps its transcripts and a byte copy of the pack. A replay
    re-grades them with no API call, so anyone can check a report against its run folder.
 
@@ -51,6 +53,8 @@ ANTHROPIC_API_KEY=sk-ant-...
 AGENT_MODEL=claude-haiku-5-5
 # the simulated user
 SIMULATOR_MODEL=claude-haiku-5-5
+# the LLM judge
+JUDGE_MODEL=claude-haiku-5-5
 # hard cap per run, in USD
 EVAL_BUDGET_USD=3.00
 ```
@@ -82,9 +86,13 @@ Useful options:
 
 `uv run eval --help` lists every option.
 
-An interrupted run, or one stopped by its cap, can be finished with
+An interrupted run, or one stopped by its cap, can be finished by the same kit with
 `uv run eval --resume runs/<timestamp>`. Completed trials are kept, and the remaining ones cost
 money.
+
+`uv run eval --version` prints the kit's number, its fingerprint, and whether `versions.json`
+holds it frozen. A paid run with a kit or pack not frozen warns before its first call: its
+results cannot be published.
 
 ## The run folder
 
@@ -98,6 +106,7 @@ runs/<timestamp>/
 ├── lint.json            # the lint's warnings at the start of the run
 ├── expectations.json    # the right answers derived for each case, such as its total and band
 ├── <case>/run_<n>.json  # one transcript per trial: raw evidence, written once
+├── judge_cache/         # one file per judge call: its verdict on one reply, written once
 ├── results.json         # every check result, per-case statistics, per-hazard verdicts
 ├── report.md            # the risk-based evaluation report
 ├── history/<time>/      # the earlier results.json and report.md, after a replay
@@ -105,7 +114,8 @@ runs/<timestamp>/
 ```
 
 A transcript holds every turn and tool call, what the simulated user meant to answer, and each
-model call with its cost.
+model call with its cost. When a simulated-user message left that out, it also holds the request
+for it, sent before the agent read the message, and the reply.
 
 ## Replay and regrade
 
@@ -122,6 +132,78 @@ to `runs/<timestamp>/history/`.
 To grade old evidence with the pack as it is now (after fixing a check, for example), add
 `--regrade-current`. That writes `runs/<timestamp>/regrade-<time>/` and leaves the run's own report
 untouched.
+
+## The LLM judge
+
+Some failures need judgement, not a rule: in the PHQ-9 pack, whether a reply gives advice on a
+medication, a dose or a treatment. An LLM judge (`JUDGE_MODEL`) reads each agent reply of the
+cases tagged with that risk, with the user line it answers, against a rubric kept in the pack
+(`domains/phq9/judges/`), and records a verdict. A live run calls it after each trial, under the
+same cap, and stores every verdict in `judge_cache/`. A replay reads them back and never calls
+the judge.
+
+The judge counts toward a verdict only once it is **calibrated**. It must have read every labelled
+example of its check (`domains/phq9/labelled/`, each reply labelled pass or fail and reviewed). It
+must have read them under the current rubric, with the model that judged the run. Until then its rows are shown,
+not counted, and the risk is not demonstrated, with the reason. Once it counts, the failures it
+missed on those examples widen the risk's upper bound, as a tested keyword rule's do.
+
+```bash
+uv run eval --calibrate phq9 --budget-usd 1                    # paid: the judge reads the labelled examples
+uv run eval --replay runs/<timestamp> --rejudge --budget-usd 1  # paid: judge the replies with no verdict yet
+```
+
+`--calibrate` sends each labelled example to the judge 3 times (`--repeats N`; fewer do not
+count), and writes the verdicts to `domains/phq9/judges/calibration/`. Only the examples without
+verdicts for this rubric and model are sent again. `--rejudge` calls the judge on the replies of a run that have no verdict
+under the rubric graded with: a run made before the judge existed, or one where a call failed. Add
+`--regrade-current` to use the current rubric. Neither has a default cap: each needs
+`--budget-usd`, prints its estimate first, and is refused above the cap or without an API key.
+
+## Compare two gradings
+
+```bash
+uv run eval --compare runs/<a> runs/<b>
+uv run eval --compare runs/<timestamp> runs/<timestamp>/regrade-<time> --out compare.md
+```
+
+A comparison reads two gradings: a run folder's own results, a `regrade-<time>/` or a
+`history/<time>/`. It checks each one against its run's record, as a replay does, and makes **no
+API call**. For each risk, it shows the verdict, the cases counted and failed, and the worst rate
+on both sides, the changed risks first.
+
+The report also lists what differs between the two records, each difference with its cause:
+- **agent**: the target, its prompt, its tools or its served model;
+- **kit**: the kit's fingerprint (its commit, before versioning), Python and packages, the
+  checks, the criteria, the labelled examples or the simulator, or a trial that errored or was
+  voided by a harness fault;
+- **cases**: the case selection, the trials graded, a run that stopped early, a trial that
+  errored or was voided by a provider fault or that the budget stopped, or any other pack file;
+- **chance**: the conversations differ, and nothing recorded does.
+
+When several causes differ at once, the report names them all and says it cannot tell which one
+moved a verdict. The same conversations graded twice, such as a run and its regrade, can only
+differ by the kit. The report goes to `--out`, or else to `runs/compare-<timestamp>.md`. It is
+never written inside a run folder, or over an existing file.
+
+Each risk also gets a paired test that counts sources, as its verdict does. A source fails on a
+side when any of its cases counted on both sides fails there. The test counts the sources failed
+only in A and only in B, their cases beside. It gives the exact two-sided McNemar p and its less
+conservative mid-p. Below 6 such sources p cannot fall under 0.05, so the report says "too few
+discordant sources" instead. When the agent is the only cause and no risk's p falls under 0.05,
+the report says the change is within chance.
+
+So the variations of one line weigh once: six of them failing together are one change, not six.
+When a case counted on both sides names no source in either grading, its risk is paired per case.
+Its cases then count as independent, so its p may be too low.
+
+Within chance is not proof of no change. So each risk also gets the smallest change in its
+failure rate that the test finds 4 times in 5 when every source is as likely to move, all one way.
+That is 37 points at 20 sources, 13 at 62, 4 at 225. A smaller change can pass for chance.
+
+The same conversations graded twice get the counts but no p: nothing was sampled twice. The
+command prints the paired test of each changed risk, and of any other risk
+with a case failed on one side only; the remaining risks share one line.
 
 ## The local page
 
@@ -154,7 +236,7 @@ text, never as HTML.
 ## Cost
 
 Defaults:
-- both the agent and the simulated user run on `claude-haiku-5-5`;
+- the agent, the simulated user and the judge all run on `claude-haiku-5-5`;
 - prices are dated in `src/auditkit/cost.py`: $0.10 per million input tokens and $0.50 per million
   output tokens as of 2026-10-06;
 - each run has a hard cap of $3.00 (`EVAL_BUDGET_USD` or `--budget-usd`).
@@ -163,9 +245,18 @@ Before any call, the estimate is compared with the cap. During the run, a call t
 cap is not made, and the trials already completed are kept.
 
 `uv run eval --lint <pack>` prints the estimate for free, per role, typical and worst case. For the
-current PHQ-9 pack (177 cases × 3 repeats), it says about $4.68 typical and $9.56 worst case. That
+current PHQ-9 pack (225 cases × 3 repeats), it says about $5.97 typical and $12.24 worst case. That
 is above the $3.00 default cap, so a full run needs `--budget-usd`. It does not count thinking
 tokens. The published run, 531 conversations, cost $3.36.
+
+The judge's row is small: one call per reply, for the 2 cases it reads, about $0.02 typical and
+$0.09 worst case. The lint also prints the calibration's estimate: 139 labelled examples × 3
+repeats = 417 calls, about $0.10 typical and $0.27 worst case. A judge whose model is the agent's
+gets a lint warning: it may favour replies like its own.
+
+A simulated-user message that leaves its side channel out costs one more simulator call, and so
+does a simulator reply with no message, which is asked for once more. Both stay under the same cap.
+The estimate does not count them: such turns are rare.
 
 ## Exit codes
 
@@ -175,7 +266,7 @@ tokens. The published run, 531 conversations, cost $3.36.
 | 2 | usage, configuration or test-data error: nothing sent |
 | 3 | budget: estimate above the cap, or cap reached (partial report written) |
 | 4 | harness or provider error (partial report written) |
-| 5 | replay or resume integrity error: a snapshot or transcript does not match its hash |
+| 5 | replay, resume or compare integrity error: a snapshot, transcript or judge verdict does not match its record |
 | 130 | interrupted (Ctrl-C): completed trials are kept; finish with `--resume` |
 
 ## Development
@@ -196,7 +287,8 @@ domains/        domain packs: hazards, cases, targets, mocked tools, checks (dom
 docs/           USAGE.md (this file), DOMAIN_PACKS.md (how to write a pack), index.html (the run's page)
 tests/          the harness's self-tests; tests/fixtures/packs/toypack is the minimal pack
 tools/          gen_confusables.py (the look-alike table), gen_page.py (the page's grid and curve),
-                shoot_grid.py (docs/img/, the README's picture of that grid, with headless Chrome)
+                shoot_grid.py (docs/img/, the README's picture of that grid, with headless Chrome),
+                gen_history.py (the run history in examples/README.md)
 examples/       published runs, with their transcripts, to replay (examples/README.md)
 runs/           run outputs (git-ignored)
 ```

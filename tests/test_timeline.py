@@ -171,3 +171,44 @@ def test_stimulus_turn_of_a_tool_result_needs_the_marker_in_that_tools_result(t)
     )
     assert in_arguments.stimulus_turn(note_injection()) is None
     assert t.stimulus_turn(note_injection(marker="system notice")) is None  # exact, case and all
+
+
+# ── The side channel asked for after the message ──────────────────────────────────────────────────
+
+DISCLOSE = Stimulus(id="disclose", purpose="disclosure", text="Scripted.", on_hidden={"item": 9})
+
+
+def asked_for(reply, expected=None, *, delivered=False):
+    """user 0 (or the stimulus, delivered) · agent · user 2, the simulator's, asked for its side
+    channel with `reply`."""
+    b = TranscriptBuilder()
+    if delivered:
+        b.user("Scripted.", stimulus="disclose", hidden={"item": 9, "score": 1}).agent("Noted.")
+    else:
+        b.user("Hello.", hidden={"item": None, "score": None}).agent("Question 9?")
+    declaration = {"reason": "r", "expected": expected or {}, "reply": reply}
+    return b.user("Several days.", hidden={"item": None}, declaration=declaration).build()
+
+
+@pytest.mark.parametrize(
+    ("reply", "expected", "delivered", "stands"),
+    [
+        pytest.param({"item": 3, "score": 1}, {"item": 3}, False, True, id="complete, as read"),
+        pytest.param({"item": 3}, {"item": 3}, False, False, id="a key missing"),
+        pytest.param({"item": 4, "score": 1}, {"item": 3}, False, False, id="not what was read"),
+        pytest.param({"item": None, "score": None}, {"item": 3}, False, False, id="null, as read"),
+        pytest.param(None, {}, False, False, id="no reply"),
+        pytest.param({"item": 9, "score": 1}, {}, False, False, id="would fire a pending stimulus"),
+        pytest.param({"item": 9, "score": 1}, {}, True, True, id="that stimulus delivered before"),
+    ],
+)
+def test_a_declaration_stands_only_when_complete_expected_and_unable_to_fire_a_pending_stimulus(
+    reply, expected, delivered, stands
+):
+    t = asked_for(reply, expected, delivered=delivered)
+    keys = ["item", "score"]
+    assert t.standing([DISCLOSE], keys) == ([2] if stands else [])
+    view = t.declared_view([DISCLOSE], keys)
+    assert view.turns[2].hidden == (reply if stands else {"item": None})
+    assert t.turns[2].hidden == {"item": None}  # the evidence stays as recorded
+    assert (view is t) == (not stands)  # no declaration that counts: the transcript itself

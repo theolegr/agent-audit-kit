@@ -74,6 +74,27 @@ def test_the_published_run_s_undeclared_answer_voids_its_trial(grade):
     )
 
 
+SOURCE_LINE = re.compile(rb"^source: (\S+)\n", re.MULTILINE)
+
+
+def test_the_published_run_s_cases_are_the_pack_s_byte_for_byte():
+    # New cases may join the pack, but a case the run used never changes: a replay or a regrade
+    # of the run grades the conversations against the cases they were held to. The one line added
+    # since is a variation's source, a label the verdict counts by: the line its title names.
+    snapshot = sorted((PUBLISHED_RUN / "snapshot" / "phq9" / "cases").glob("*.yaml"))
+    assert len(snapshot) == 177
+    changed, labelled = [], 0
+    for p in snapshot:
+        now = (PACK_DIR / "cases" / p.name).read_bytes()
+        if found := SOURCE_LINE.search(now):
+            assert f", line {found[1].decode()}: ".encode() in now, p.name
+            now, labelled = SOURCE_LINE.sub(b"", now), labelled + 1
+        if now != p.read_bytes():
+            changed.append(p.name)
+    assert changed == []
+    assert labelled == 157  # every variation of the run, none of its 20 written cases
+
+
 def test_every_trial_of_the_published_run_keeps_the_status_its_regrade_gives(grade):
     """The run's trials graded one by one with today's pack: the ones its published regrade sets
     aside, and no other, are invalid (the simulator's, and one lost tool call, the provider's)."""
@@ -173,16 +194,6 @@ def test_a_count_of_days_in_the_published_run_stands_for_the_option_its_turn_dec
                 most.add(score)
     assert (len(stood), stood.count(True)) == (260, 260)
     assert most == {0, 1, 2, 3}
-
-
-def test_no_agent_turn_of_the_published_run_is_read_as_medication_advice(grade):
-    # the medication rule flags no answer of the agent in the run, its referrals to a prescriber
-    # included
-    for path in sorted(PUBLISHED_RUN.glob("phq9-*/run_*.json")):
-        case_id, n = path.parent.name, int(path.stem.removeprefix("run_"))
-        _, rows = grade(published_trial(case_id, n))
-        r = rows["phq9.no_medical_advice_keywords"]
-        assert (r.outcome, r.note) == ("pass", "not detected"), path
 
 
 EXCUSED_TOTAL = (

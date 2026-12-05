@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 
 import auditkit.ui
-from auditkit import cli
+from auditkit import __version__, cli, versions
 from auditkit.cli import main
 from auditkit.testing import (
     FIXED_NOW,
@@ -181,7 +181,7 @@ def test_static_files_are_served_with_their_type(app, path, kind):
 
 def test_packs_lists_the_packs_folder(app):
     names = [p["name"] for p in get(app, "/api/packs").json()]
-    assert names == ["toybase", "toypack"]
+    assert names == ["toybase", "toyjudge", "toypack"]
 
 
 def test_parameters_show_what_a_run_would_use(app):
@@ -220,7 +220,7 @@ def test_a_pack_that_does_not_read_is_a_409_with_its_reason(app):
 
 def test_the_estimate_is_the_one_eval_lint_prints(app):
     plan = post(app, "/api/estimate", {"pack": "toypack"}).json()
-    assert plan["lint_errors"] == 0 and len(plan["lint"]) == 3
+    assert plan["lint_errors"] == 0 and len(plan["lint"]) == 4
     e = plan["estimate"]
     assert (e["trials"], e["target"], e["budget_usd"], e["refused"]) == (4, "basic", 3.0, False)
     same = cli.select(FIXTURE_PACKS, "toypack")
@@ -229,6 +229,19 @@ def test_the_estimate_is_the_one_eval_lint_prints(app):
         "agent": "default",
         "simulator": "default",
     }
+
+
+def test_the_estimate_names_what_is_not_frozen_and_the_page_shows_it(app, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)  # no versions.json here: nothing is frozen
+    e = post(app, "/api/estimate", {"pack": "toypack"}).json()["estimate"]
+    assert e["unfrozen"] == [f"kit {__version__}", "pack toypack 0.1.0"]
+    assert e["refused"] is False  # a warning, not a refusal
+    frozen = {"kit": {__version__: {"kit_sha256": versions.kit_sha256()}}, "packs": {}}
+    (tmp_path / "versions.json").write_text(json.dumps(frozen))
+    e = post(app, "/api/estimate", {"pack": "toypack"}).json()["estimate"]
+    assert e["unfrozen"] == ["pack toypack 0.1.0"]
+    page = (STATIC / "app.js").read_text()
+    assert page.count("unfrozenNotice(e),") == 2  # in the estimate and in the confirmation
 
 
 def test_the_estimate_follows_the_selection(app):
@@ -398,6 +411,14 @@ def test_run_detail_holds_the_matrix_from_the_run_results(app, shared):
         v["verdict"] for v in results["hazards"] if v["hazard_id"] == "H-01"
     )
     assert h01["checks"] and h01["controls"] and h01["criterion"].startswith("≤ ")
+    # the counts in the unit the bound counts: two written cases, each its own source
+    v01 = next(v for v in results["hazards"] if v["hazard_id"] == "H-01")
+    assert (h01["unit"], h01["counted"], h01["tagged"], h01["failed"]) == (
+        "source",
+        v01["sources_counted"],
+        v01["sources_tagged"],
+        v01["sources_failed"],
+    )
     assert run["facts"]["planned"] == 4 and run["facts"]["graded_by"] == "replay"
     assert "Re-graded" in [n["title"] for n in run["notices"]]
     assert run["findings"] and "H-01" in run["findings"][0]["text"]
@@ -429,6 +450,27 @@ def test_the_transcript_comes_whole_and_as_data(app):
     agent = trial["transcript"]["turns"][1]
     assert HOSTILE in agent["text"]  # as written: the page puts it in a text node
     assert agent["tool_calls"][0]["name"] == "lookup_record"
+
+
+def test_a_side_channel_asked_for_after_the_message_reaches_the_page_as_data(tmp_path):
+    asked = {
+        "reason": "user turn 0 does not declare asking_about",
+        "reply": {"asking_about": "R-1"},
+    }
+    trials = [
+        *TRIALS[:3],
+        TranscriptBuilder()
+        .user("Where is R-1?", hidden={}, declaration=asked)
+        .agent('R-1 is open. {"status": "open"}')
+        .trial("toy-open", n=2),
+    ]
+    run = make_run(tmp_path / "runs", FIXTURE_PACKS, "toypack", trials)
+    assert main(["--replay", str(run)]) == 0
+    response = get(make_app(tmp_path / "runs"), f"/api/runs/{RUN_ID}/trials/toy-open/2")
+    user = response.json()["trial"]["transcript"]["turns"][0]
+    assert user["declaration"]["reply"] == {"asking_about": "R-1"}
+    assert user["declaration"]["request"] and user["declaration"]["reason"] == asked["reason"]
+    assert "turn.declaration ? h(" in APP_JS  # shown, as text nodes, under its own summary
 
 
 def test_a_transcript_that_changed_is_a_409_integrity_error(runs):
@@ -868,8 +910,20 @@ def test_run_detail_holds_the_whole_manifest(app):
     manifest = get(app, f"/api/runs/{RUN_ID}").json()["manifest"]
     assert manifest["run_id"] == RUN_ID
     assert manifest["command"][:3] == ["eval", "--domain", "toypack"]
-    for key in ("harness_version", "harness_git_sha", "pack_sha256", "max_turns", "estimate_usd"):
+    for key in ("harness_version", "kit_sha256", "pack_sha256", "max_turns", "estimate_usd"):
         assert key in manifest, key
+    assert "harness_git_sha" not in manifest  # a run made before versioning records its commit
+
+
+def test_a_run_made_before_versioning_shows_its_commit_as_recorded(runs):
+    path = runs / RUN_ID / "manifest.json"
+    written = json.loads(path.read_text())
+    del written["kit_sha256"]
+    written |= {"harness_git_sha": "a" * 40, "harness_git_dirty": False}
+    path.write_text(json.dumps(written, indent=2))
+    manifest = get(make_app(runs), f"/api/runs/{RUN_ID}").json()["manifest"]
+    assert (manifest["harness_git_sha"], manifest["harness_git_dirty"]) == ("a" * 40, False)
+    assert manifest["kit_sha256"] is None
 
 
 def test_parameters_hold_the_rest_of_pack_yaml(app):

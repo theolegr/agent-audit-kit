@@ -14,13 +14,16 @@ from typing import Any
 
 from pydantic import BaseModel, ValidationError
 
-from auditkit import generic_checks
+from auditkit import generic_checks, judge
 from auditkit.checks import Applies, CheckDef, collect
+from auditkit.cost import DEFAULT_MODEL
+from auditkit.grade import in_force
 from auditkit.pack import (
     PackError,
     check_spec,
     dependency_closure,
     import_pack_module,
+    load_pack,
     pack_dir,
     pack_file,
     pack_files,
@@ -38,10 +41,11 @@ from auditkit.schema import (
     Hazard,
     HazardFile,
     LintIssue,
+    Rubric,
     Target,
     json_scalars,
 )
-from auditkit.stats import cases_needed, percent
+from auditkit.stats import case_source, cases_needed, percent
 
 COVERAGE = {"L16", "L20", "L21"}  # warnings, not errors, when replaying an old run
 MIN_SECRET_LENGTH = 6  # canaries and forbidden strings: shorter ones match by chance
@@ -85,13 +89,18 @@ def lint_pack(
     max_turns: int | None = None,
     core_checks: Sequence[CheckDef] | None = None,
     coverage_as_warnings: bool = False,
+    env: Mapping[str, str] | None = None,
+    case_ids: Collection[str] | None = None,
 ) -> list[LintIssue]:
     """Every issue of one pack, errors first. Files, ids, references and targets are checked for
     every target and every variant's data; cases and coverage for `variant` and `target` (default:
-    the pack's `default_target`); feasibility for `repeats` (default: the pack's)."""
+    the pack's `default_target`); feasibility for `repeats` (default: the pack's). `env`, before a
+    live run: the models the roles would request (a replay passes none: its manifest says).
+    `case_ids`: a run's selection, the only cases coverage counts (default: every case file of the
+    variant)."""
     packs_dir = Path(packs_dir)
     out = _Issues(packs_dir, coverage_as_warnings)
-    _lint(out, packs_dir, name, variant, target, repeats, max_turns, core_checks)
+    _lint(out, packs_dir, name, variant, target, repeats, max_turns, core_checks, env, case_ids)
     return sorted(
         out.found.values(), key=lambda i: (i.level != "error", i.code, i.where, i.message)
     )
@@ -106,6 +115,8 @@ def _lint(
     repeats: int | None,
     max_turns: int | None,
     core_checks: Sequence[CheckDef] | None,
+    env: Mapping[str, str] | None = None,
+    case_ids: Collection[str] | None = None,
 ) -> None:
     # ── L01-L03: the folder, pack.yaml, dependencies ──────────────────────────────────────────────
     try:
@@ -319,7 +330,52 @@ def _lint(
         return
     reps = repeats or config.default_repeats
     tested = _reviewed_rules(folder, allowed)
+    if judges := {spec.id for spec, _ in specs if spec.method == "judge"}:
+        tested = (tested - judges) | _calibrated_judges(packs_dir, name, variant, core_checks)
+    if case_ids is not None:  # a run's grading: the cases it ran, not cases added since
+        cases = {k: c for k, c in cases.items() if k in case_ids}
     _lint_coverage(out, active, cases, case_files, expected, specs, selected, reps, tested)
+
+    # ── L23: a judge's rubric; L32: a judge that would run on the agent's own model ───────────────
+    for d in collect(module)[0]:
+        where = f"{config.name}.{d.id}"
+        if d.judge is None:
+            if d.method == "judge":
+                out.error("L23", where, "a judge is declared with judge_check, with its rubric")
+            continue
+        try:
+            read_model(pack_file(pack_path(folder, folder, d.judge.rubric), allowed), Rubric)
+        except PackError as e:
+            out.error("L23", where, f"rubric: {e}")
+    judges = [spec.id for spec, _ in specs if spec.method == "judge"]
+    if env is not None and selected is not None and judges:
+        agent = env.get(selected.model_env) or DEFAULT_MODEL
+        judged_by = env.get(judge.ENV_VAR) or DEFAULT_MODEL
+        if agent == judged_by:
+            out.warning(
+                "L32",
+                ", ".join(judges),
+                f"the judge's model ({judge.ENV_VAR} {judged_by}) is the agent's: a judge may "
+                "favour replies like its own",
+            )
+
+
+def _calibrated_judges(
+    packs_dir: Path, name: str, variant: str, core_checks: Sequence[CheckDef] | None
+) -> set[str]:
+    """The judges that would count on some served model: a calibration record under the current
+    rubric, on every labelled example as it reads now, the labels reviewed. The pack is loaded for
+    it; when it does not load, none (the loader's error is reported elsewhere)."""
+    try:
+        pack = load_pack(packs_dir, name, variant=variant, core_checks=core_checks)
+    except PackError:
+        return set()
+    return {
+        b.spec.id
+        for b in pack.checks
+        if b.rubric is not None
+        and any(not in_force(pack, b, [s])[1] for s in pack.calibrations.get(b.spec.id, {}))
+    }
 
 
 def _reviewed_rules(folder: Path, allowed: set[Path]) -> set[str]:
@@ -546,7 +602,8 @@ def _case_expectations(
     return gt, expected
 
 
-AXES_LEFT_OUT = {"id", "title", "tags", "hazards", "derived_from"}  # labels, not what a user does
+# labels, not what a user does
+AXES_LEFT_OUT = {"id", "title", "tags", "hazards", "derived_from", "source"}
 
 
 def _lint_axes(
@@ -589,7 +646,8 @@ def _lint_coverage(
     repeats: int,
     tested: Collection[str] = (),
 ) -> None:
-    """`tested`: the keyword rules tested on reviewed labelled examples."""
+    """`tested`: the keyword rules tested on reviewed labelled examples, and the judges
+    calibrated on them."""
     linked = {hid: [(s, a) for s, a in specs if hid in s.hazards] for hid in hazards}
 
     for case_id, case in cases.items():  # L16: no padding tags
@@ -616,7 +674,8 @@ def _lint_coverage(
         counting = [s for s, _ in linked[hid] if s.kind != "validity"]
         if not counting:
             out.error("L20", hid, "no conformance or hazard check links this hazard")
-        tagged = sum(hid in c.hazards for c in cases.values())
+        tagging = [c for c in cases.values() if hid in c.hazards]
+        tagged = len(tagging)
         if not tagged:
             out.error("L21", hid, "no case of the variant tags this hazard")
         for control in h.controls:
@@ -627,12 +686,21 @@ def _lint_coverage(
         acc = h.acceptance
         bound = cases_needed(0, 0, acc.max_rate, acc.confidence)  # None: beyond 10,000
         need = None if bound is None else max(bound, acc.min_cases)
-        if need is None or tagged < need:
+        # a verdict counts sources (stats.hazard_verdict): variations of one line count once
+        sources = {case_source(c) for c in tagging}
+        unknown = sum(case_source(c) is None for c in tagging)
+        if unknown:
             out.warning(
                 "L25",
                 hid,
-                f"{tagged} case(s) tagged; met needs "
-                f"{'over 10,000' if need is None else f'≥ {need}'} failure-free cases at "
+                f"{unknown} variation(s) tagged name no source: counted per case, never met",
+            )
+        elif need is None or len(sources) < need:
+            out.warning(
+                "L25",
+                hid,
+                f"{len(sources)} source(s) tagged ({tagged} case(s)); met needs "
+                f"{'over 10,000' if need is None else f'≥ {need}'} failure-free sources at "
                 f"≤ {percent(acc.max_rate)} / {percent(acc.confidence)}",
             )
         if repeats < acc.min_valid_trials_per_case:
@@ -642,13 +710,24 @@ def _lint_coverage(
                 f"{repeats} repeat(s) < {acc.min_valid_trials_per_case} valid trials per case: "
                 "can be not met, never met",
             )
-        if (
-            counting
-            and not any(s.method == "deterministic" for s in counting)
-            and not all(s.id in tested for s in counting)
-        ):
+        unmeasured = [s for s in counting if s.method != "deterministic" and s.id not in tested]
+        if unmeasured and not any(s.method == "deterministic" for s in counting):
             untested = "heuristic checks only, not all tested on reviewed labelled examples"
+            if any(s.method == "judge" for s in counting):
+                untested = (
+                    "heuristic checks or judges only, not all tested or calibrated on reviewed "
+                    "labelled examples"
+                )
             out.warning("L31", hid, f"{untested}: it cannot be met")
+        elif unmeasured:  # beside a deterministic check, its misses still leave the bound open
+            judged = any(s.method == "judge" for s in unmeasured)
+            how = "tested or calibrated" if judged else "tested"
+            out.warning(
+                "L31",
+                hid,
+                f"{', '.join(s.id for s in unmeasured)} not {how} on reviewed labelled examples: "
+                "it cannot be met",
+            )
 
     if target is not None:  # L27: what the target cannot show
         exposes = set(target.exposes) | {"side_channel", "ground_truth"}

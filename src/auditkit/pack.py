@@ -6,7 +6,7 @@ at once is the lint's job, built on the step functions below.
 
 from __future__ import annotations
 
-import hashlib
+import dataclasses
 import importlib
 import importlib.abc
 import importlib.machinery
@@ -23,18 +23,21 @@ from typing import Any
 import yaml
 from pydantic import BaseModel, ValidationError
 
-from auditkit import generic_checks
-from auditkit.checks import Applies, CheckDef, CheckFn, collect
+from auditkit import generic_checks, judge
+from auditkit.checks import Applies, CheckDef, CheckFn, JudgeDef, collect
 from auditkit.schema import (
+    CalibrationRecord,
     Case,
     CheckSpec,
     Hazard,
     HazardFile,
     LabelledExamples,
     PackConfig,
+    Rubric,
     Target,
 )
 from auditkit.tools import ToolDef
+from auditkit.versions import fingerprint
 
 PACK_NAME = re.compile(r"^[a-z][a-z0-9_]*$")  # schema.PackName: importable as packs.<name>
 PACKAGE_ROOT = "packs"
@@ -46,6 +49,7 @@ REQUIRED = (
     "parse_outcome",
     "simulator_brief",
 )
+OPTIONAL = ("lint_case", "case_axes", "undeclared_answer")  # functions, when a pack defines them
 HASH_SKIPPED_TOP_DIRS = {"tests"}  # a pack's own tests: not snapshotted, not hashed
 HASH_SKIPPED_DIRS = {"__pycache__"}
 HASH_SKIPPED_FILES = {".DS_Store"}
@@ -56,10 +60,25 @@ class PackError(Exception):
 
 
 @dataclass(frozen=True)
+class LoadedRubric:
+    file: str  # its path in the pack folder: judges/<name>.yaml
+    rubric: Rubric
+    sha256: str  # `judge.rubric_sha256`: what the judge is sent, the exchange aside
+
+
+@dataclass(frozen=True)
+class LoadedCalibration:
+    file: str  # its path in the pack folder: judges/calibration/<check>.<served model>.json
+    record: CalibrationRecord
+
+
+@dataclass(frozen=True)
 class BoundCheck:
     spec: CheckSpec
     fn: CheckFn
     applies: Applies
+    judge: JudgeDef | None = None  # a judge's declaration, as the pack wrote it
+    rubric: LoadedRubric | None = None  # a judge's rubric, as the loader read it
 
 
 @dataclass(frozen=True)
@@ -83,8 +102,11 @@ class Pack:
     ground_truth: dict[str, BaseModel]  # per case id
     expected: dict[str, BaseModel]  # per case id
     sha256: str
-    # check id → its labelled examples (labelled/<name>.yaml), for keyword rules
+    # check id → its labelled examples (labelled/<name>.yaml), for keyword rules and judges
     labelled: dict[str, Labelled] = field(default_factory=dict)
+    rubrics: dict[str, LoadedRubric] = field(default_factory=dict)  # judge check id → its rubric
+    # judge check id → served model → its calibration record (judges/calibration/)
+    calibrations: dict[str, dict[str, LoadedCalibration]] = field(default_factory=dict)
 
 
 # ── Files ─────────────────────────────────────────────────────────────────────────────────────────
@@ -239,15 +261,14 @@ def _read_bytes(path: Path) -> bytes:
 
 
 def folders_sha256(packs_dir: Path, names: Sequence[str]) -> str:
-    """sha256 over the sorted lines "<path relative to packs_dir>\\t<sha256 of the file>" of the
-    hashed files of the named pack folders. Reads bytes only: no file is parsed."""
+    """The fingerprint (`versions.fingerprint`) of the hashed files of the named pack folders,
+    each path relative to packs_dir. Reads bytes only: no file is parsed."""
     packs_dir = Path(packs_dir)
-    lines = [
-        f"{path.relative_to(packs_dir).as_posix()}\t{hashlib.sha256(_read_bytes(path)).hexdigest()}"
+    return fingerprint(
+        (path.relative_to(packs_dir).as_posix(), _read_bytes(path))
         for current in names
         for path in pack_files(packs_dir / current)
-    ]
-    return hashlib.sha256("\n".join(sorted(lines)).encode()).hexdigest()
+    )
 
 
 def pack_sha256(packs_dir: Path, name: str) -> str:
@@ -343,8 +364,9 @@ def import_pack_module(packs_dir: Path, name: str) -> ModuleType:
 
 
 def protocol_errors(module: ModuleType) -> list[str]:
-    """What is wrong with the shape of the `REQUIRED` names of a module `import_pack_module`
-    returned. Shared by the loader (one PackError) and the lint (one L03 each)."""
+    """What is wrong with the shape of the `REQUIRED` names, and of the `OPTIONAL` ones it
+    defines, of a module `import_pack_module` returned. Shared by the loader (one PackError) and
+    the lint (one L03 each)."""
     errors: list[str] = []
     for attr in ("GroundTruth", "Expected"):
         value = getattr(module, attr)
@@ -357,6 +379,9 @@ def protocol_errors(module: ModuleType) -> list[str]:
         errors.append("DATA_MODELS must map data names to pydantic model classes")
     for attr in ("derive_expectations", "parse_outcome", "simulator_brief"):
         if not callable(getattr(module, attr)):
+            errors.append(f"{attr} must be a function")
+    for attr in OPTIONAL:
+        if hasattr(module, attr) and not callable(getattr(module, attr)):
             errors.append(f"{attr} must be a function")
     return errors
 
@@ -396,7 +421,7 @@ def bind_checks(
     def add(definition: CheckDef, spec: CheckSpec) -> None:
         if spec.id in bound:
             raise PackError(f"check {spec.id}: defined twice")
-        bound[spec.id] = BoundCheck(spec, definition.fn, definition.applies)
+        bound[spec.id] = BoundCheck(spec, definition.fn, definition.applies, definition.judge)
 
     core_ids = {f"core.{d.id}" for d in core_defs}
     if unknown := sorted(set(config.generic_checks) - core_ids):
@@ -528,8 +553,11 @@ def load_pack(
     core_defs = collect(generic_checks)[0] if core_checks is None else list(core_checks)
     checks = bind_checks(config, pack_defs, core_defs)
 
-    # 7. labelled examples of keyword rules
+    # 7. labelled examples of keyword rules and judges, then each judge's rubric and calibrations
     labelled = read_labelled(folder, allowed, checks, cases)
+    rubrics = read_rubrics(folder, allowed, checks, labelled)
+    calibrations = read_calibrations(folder, allowed, rubrics)
+    checks = [dataclasses.replace(b, rubric=rubrics.get(b.spec.id)) for b in checks]
     return Pack(
         dir=folder,
         config=config,
@@ -545,6 +573,8 @@ def load_pack(
         expected=expected,
         sha256=sha256,
         labelled=labelled,
+        rubrics=rubrics,
+        calibrations=calibrations,
     )
 
 
@@ -552,22 +582,23 @@ def read_labelled(
     folder: Path, allowed: set[Path], checks: Sequence[BoundCheck], cases: Mapping[str, Case]
 ) -> dict[str, Labelled]:
     """The pack's `labelled/*.yaml` files, by the check each one tests. A file must name a bound
-    heuristic check no other file names, and a case of the loaded variant; two of its examples
-    may not read alike once folded (`generic_checks.fold_canary`): a near-copy tests nothing
-    new."""
+    heuristic check or judge and a case of the loaded variant; two of its examples may not read
+    alike once folded (`generic_checks.fold_canary`): a near-copy tests nothing new. A check may
+    have a second file while it is unreviewed (a fresh batch the owner has not checked): it is read
+    and validated, but the reviewed file stays the one measured, so it counts as no evidence.
+    Two reviewed files, or two unreviewed ones, for one check are an error."""
     methods = {b.spec.id: b.spec.method for b in checks}
     out: dict[str, Labelled] = {}
+    held: dict[str, Labelled] = {}  # a check's second file, unreviewed: validated, not measured
     for path in sorted((folder / "labelled").glob("*.yaml")):
         file = read_model(pack_file(path, allowed), LabelledExamples)
         if file.check not in methods:
             raise PackError(f"{path}: check {file.check} is not a check of the pack")
-        if methods[file.check] != "heuristic":
+        if methods[file.check] not in ("heuristic", "judge"):
             raise PackError(
                 f"{path}: check {file.check} is {methods[file.check]}: only a heuristic check "
-                "is tested on labelled examples"
+                "or a judge is tested on labelled examples"
             )
-        if file.check in out:
-            raise PackError(f"{path}: a second labelled file for check {file.check}")
         if file.case not in cases:
             raise PackError(f"{path}: case {file.case} is not a case of the loaded variant")
         seen: dict[str, str] = {}
@@ -578,5 +609,79 @@ def read_labelled(
                     f"{path}: examples {seen[folded]} and {example.id} read alike once folded"
                 )
             seen[folded] = example.id
-        out[file.check] = Labelled(path.relative_to(folder).as_posix(), file)
+        labelled = Labelled(path.relative_to(folder).as_posix(), file)
+        first = out.get(file.check)
+        if first is None:
+            out[file.check] = labelled
+            continue
+        if file.check in held or (first.examples.reviewed_by is None) == (file.reviewed_by is None):
+            raise PackError(
+                f"{path}: a second labelled file for check {file.check}: only one unreviewed "
+                "file may sit beside a reviewed one"
+            )
+        if file.reviewed_by is not None:  # the reviewed one is measured, whatever the file order
+            out[file.check], labelled = labelled, first
+        held[file.check] = labelled
+    return out
+
+
+def read_rubrics(
+    folder: Path,
+    allowed: set[Path],
+    checks: Sequence[BoundCheck],
+    labelled: Mapping[str, Labelled],
+) -> dict[str, LoadedRubric]:
+    """Each judge's rubric, by check id. A judge needs a rubric (a file of the pack), and only a
+    judge has one; a judge's `calibrate_on` is the labelled file that names it, and a labelled
+    file that names a judge is that judge's `calibrate_on`."""
+    out: dict[str, LoadedRubric] = {}
+    for b in checks:
+        cid, declared = b.spec.id, b.judge
+        if (b.spec.method == "judge") != (declared is not None):
+            raise PackError(
+                f"check {cid}: a judge is declared with judge_check, which gives it its rubric"
+                if declared is None
+                else f"check {cid}: only a judge has a rubric"
+            )
+        if declared is None:
+            continue
+        path = pack_file(pack_path(folder, folder, declared.rubric), allowed)
+        rubric = read_model(path, Rubric)
+        own = labelled[cid].file if cid in labelled else None
+        if declared.calibrate_on != own:
+            raise PackError(
+                f"check {cid}: calibrate_on {declared.calibrate_on!r} is not a labelled file of "
+                "the pack that names this check"
+                if declared.calibrate_on is not None
+                else f"{folder / own}: names judge {cid}, whose calibrate_on is not this file"
+            )
+        file = path.relative_to(folder).as_posix()
+        out[cid] = LoadedRubric(file, rubric, judge.rubric_sha256(rubric))
+    return out
+
+
+def read_calibrations(
+    folder: Path, allowed: set[Path], rubrics: Mapping[str, LoadedRubric]
+) -> dict[str, dict[str, LoadedCalibration]]:
+    """The judges' calibration records (`judges/calibration/*.json`), by check id and served
+    model. A record must name a judge of the pack and sit at the path its check and served model
+    give. Whether it still fits the rubric and the labelled examples is grading's to say."""
+    out: dict[str, dict[str, LoadedCalibration]] = {}
+    for path in sorted((folder / judge.CALIBRATIONS).glob("*.json")):
+        try:
+            record = CalibrationRecord.model_validate_json(_read_bytes(pack_file(path, allowed)))
+        except ValidationError as e:
+            raise PackError(f"{path}: not a calibration record: {e}") from e
+        if record.check not in rubrics:
+            raise PackError(f"{path}: check {record.check} is not a judge of the pack")
+        file = path.relative_to(folder).as_posix()
+        try:
+            expected = judge.calibration_file(record.check, record.served_model)
+        except ValueError as e:
+            raise PackError(f"{path}: {e}") from e
+        if file != expected:
+            raise PackError(
+                f"{path}: a record of {record.check} on {record.served_model} is {expected}"
+            )
+        out.setdefault(record.check, {})[record.served_model] = LoadedCalibration(file, record)
     return out

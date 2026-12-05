@@ -372,6 +372,10 @@ class App:
             "budget_usd": budget,
             "refused": chosen.typical_usd > budget,
             "prices_as_of": PRICES_AS_OF,
+            # the kit or the pack not frozen: the run cannot be published (it still runs)
+            "unfrozen": cli.unfrozen(
+                chosen.pack.config.name, chosen.pack.config.version, chosen.pack.sha256
+            ),
         }
         return out
 

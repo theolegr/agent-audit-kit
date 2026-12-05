@@ -34,6 +34,7 @@ from auditkit.schema import (
     Case,
     Hazard,
     HazardFile,
+    HazardVerdict,
     PackConfig,
     Results,
     RunManifest,
@@ -192,6 +193,14 @@ def _pack_data(
     return config, hazards, cases, targets
 
 
+def _in_unit(v: HazardVerdict, figure: str) -> int:
+    """A verdict's tagged, counted or failed figure in the unit its bound counts: sources, or
+    cases when a variation names no source (and in every grading before sources counted)."""
+    if v.unit == "source":
+        return getattr(v, f"sources_{figure}") or 0
+    return getattr(v, f"cases_{figure}")
+
+
 def _hazard(h: Hazard) -> dict[str, Any]:
     return {
         "id": h.id,
@@ -337,6 +346,16 @@ def list_runs(runs_dir: Path) -> list[dict[str, Any]]:
     return out
 
 
+def _as_recorded(manifest: RunManifest) -> dict[str, Any]:
+    """The manifest as its file holds it: a run made before versioning keeps its git fields,
+    which are read but never written."""
+    out = manifest.model_dump(mode="json")
+    for name in ("harness_git_sha", "harness_git_dirty"):
+        if name in manifest.model_fields_set:
+            out[name] = getattr(manifest, name)
+    return out
+
+
 def _snapshot(path: Path, manifest: RunManifest) -> tuple[PackConfig, list[Hazard], list[Case]]:
     """The run's own hazards (its variant's) and cases, from its snapshot."""
     snapshot = path / runfolder.SNAPSHOT
@@ -421,6 +440,11 @@ def run_detail(runs_dir: Path, run_id: str) -> dict[str, Any]:
             "cases_tagged": v.cases_tagged if v else None,
             "cases_counted": v.cases_counted if v else None,
             "cases_failed": v.cases_failed if v else None,
+            # what the bound counts: sources (each line of variations once), or cases
+            "unit": v.unit if v else None,
+            "counted": _in_unit(v, "counted") if v else None,
+            "tagged": _in_unit(v, "tagged") if v else None,
+            "failed": _in_unit(v, "failed") if v else None,
             "observed_rate": v.observed_rate if v else None,
             "upper_bound": v.upper_bound if v else None,
             "confidence": h.acceptance.confidence,
@@ -467,7 +491,7 @@ def run_detail(runs_dir: Path, run_id: str) -> dict[str, Any]:
             "graded": parts["graded"],
         },
         "notices": notices,
-        "manifest": manifest.model_dump(mode="json"),
+        "manifest": _as_recorded(manifest),
         "cases": [{"id": c.id, "title": c.title, "hazards": c.hazards} for c in cases],
         "case_ids": manifest.case_ids,
         "repeats": manifest.repeats,

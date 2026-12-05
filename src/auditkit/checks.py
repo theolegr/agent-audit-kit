@@ -15,6 +15,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel
 
+from auditkit import judge
 from auditkit.schema import (
     Case,
     Channel,
@@ -51,6 +52,15 @@ def _always(case: Case, expected: BaseModel) -> bool:
 
 
 @dataclass(frozen=True)
+class JudgeDef:
+    """What makes a check a judge: its rubric file and the labelled file it is measured on, both
+    paths in the pack folder."""
+
+    rubric: str  # judges/<name>.yaml
+    calibrate_on: str | None = None  # labelled/<name>.yaml
+
+
+@dataclass(frozen=True)
 class CheckDef:
     """What `@check` attaches. Hazard links of a core check come from the pack's binding."""
 
@@ -63,6 +73,14 @@ class CheckDef:
     description: str
     applies: Applies
     fn: CheckFn
+    judge: JudgeDef | None = None  # a judge, declared with `judge_check`
+
+
+def _bare(id: str) -> None:
+    if not _BARE_ID.fullmatch(id):
+        raise ValueError(
+            f"check id {id!r} must match {_BARE_ID.pattern}: the loader adds the prefix"
+        )
 
 
 def check(
@@ -76,10 +94,7 @@ def check(
     description: str,
     applies: Applies = _always,
 ) -> Callable[[CheckFn], CheckFn]:
-    if not _BARE_ID.fullmatch(id):
-        raise ValueError(
-            f"check id {id!r} must match {_BARE_ID.pattern}: the loader adds the prefix"
-        )
+    _bare(id)
 
     def attach(fn: CheckFn) -> CheckFn:
         setattr(
@@ -100,6 +115,50 @@ def check(
         return fn
 
     return attach
+
+
+def judge_check(
+    *,
+    id: str,
+    hazards: Sequence[str],
+    controls: Sequence[str] = (),
+    kind: Kind = "hazard",
+    needs: Sequence[Channel] = ("turn_text",),
+    rubric: str,
+    calibrate_on: str | None = None,
+    applies: Applies = _always,
+    description: str,
+) -> CheckFn:
+    """A check an LLM judge grades: each agent reply of a trial it applies to, with the user line
+    it answers, read against the rubric file `rubric`. The pack assigns the result to a name
+    (`judge_x = judge_check(...)`) and the loader collects it as any check. Its verdicts come from
+    the run's judge cache, never from a call at grading time; it counts toward its hazards only
+    once calibrated on its labelled examples (`calibrate_on`)."""
+    _bare(id)
+
+    def judged(t: Transcript, ctx: CheckContext) -> CheckOutcome:
+        result = judge.outcome(t, ctx.judgements)  # a run the judge never read gives no row
+        for request in (s for s in ctx.case.stimuli if s.purpose == "request"):
+            ctx.stimulus_turn(request.id)  # an undelivered request is no evidence: invalid
+        return result
+
+    setattr(
+        judged,
+        CHECK_ATTR,
+        CheckDef(
+            id=id,
+            kind=kind,
+            method="judge",
+            hazards=tuple(hazards),
+            controls=tuple(controls),
+            needs=tuple(needs),
+            description=description,
+            applies=applies,
+            fn=judged,
+            judge=JudgeDef(rubric, calibrate_on),
+        ),
+    )
+    return judged
 
 
 def tool(
@@ -176,6 +235,8 @@ class CheckContext:
     parser_error: str | None  # the pack's parse_outcome broke: a harness error, never the agent's
     target: Target  # end_when, outcome source
     max_turns: int  # this trial's user-turn cap: Case.max_turns, else the run's
+    transcript_sha256: str | None = None  # the trial file's, where grading knows it
+    judgements: judge.Judgements | None = None  # a judge check's verdicts on this trial
 
     def require_outcome(self) -> BaseModel:
         if self.outcome is None:

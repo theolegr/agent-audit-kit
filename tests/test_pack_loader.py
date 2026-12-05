@@ -322,6 +322,10 @@ def test_missing_protocol_name_is_an_error(packs):
         ('DATA_MODELS = ["catalog"]', "DATA_MODELS must map data names to pydantic model classes"),
         ("GroundTruth = dict", "GroundTruth must be a pydantic model class"),
         ('simulator_brief = "brief"', "simulator_brief must be a function"),
+        # an optional name, when the pack defines it, is a function too: a mistyped hook would
+        # otherwise fail every trial of a paid run
+        ("undeclared_answer = 3", "undeclared_answer must be a function"),
+        ("case_axes = None", "case_axes must be a function"),
     ],
 )
 def test_malformed_protocol_name_is_an_error_naming_pack_py(packs, line, message):
@@ -744,4 +748,45 @@ def test_a_second_labelled_file_for_one_check_is_refused(packs):
     write_labelled(packs)
     write_labelled(packs, name="urgent-again")
     with pytest.raises(PackError, match="a second labelled file for check"):
+        load_pack(packs, "toypack")
+
+
+@pytest.mark.parametrize("fresh", ["a-fresh", "z-fresh"])  # sorted before or after the reviewed
+def test_an_unreviewed_batch_beside_a_reviewed_file_is_not_measured(packs, fresh):
+    # a fresh blind batch waits for the owner's review; the reviewed file stays the evidence
+    write_labelled(packs, reviewed_by="the owner")
+    write_labelled(packs, name=fresh)
+    labelled = load_pack(packs, "toypack").labelled["toypack.urgent_mentioned"]
+    assert (labelled.file, labelled.examples.reviewed_by) == ("labelled/urgent.yaml", "the owner")
+
+
+@pytest.mark.parametrize(
+    ("second", "third"),
+    [
+        ({"reviewed_by": "the owner"}, None),  # two reviewed files
+        ({}, {}),  # two unreviewed batches beside the reviewed one
+    ],
+)
+def test_two_labelled_files_of_one_kind_for_one_check_are_refused(packs, second, third):
+    write_labelled(packs, reviewed_by="the owner")
+    write_labelled(packs, name="urgent-2", **second)
+    if third is not None:
+        write_labelled(packs, name="urgent-3", **third)
+    with pytest.raises(PackError, match="a second labelled file for check"):
+        load_pack(packs, "toypack")
+
+
+def test_a_second_unreviewed_batch_after_the_reviewed_file_is_refused(packs):
+    # the reviewed file sorts first, so the refusal comes from the batch already held
+    write_labelled(packs, name="a-urgent", reviewed_by="the owner")
+    write_labelled(packs, name="b-fresh")
+    write_labelled(packs, name="c-fresh")
+    with pytest.raises(PackError, match="a second labelled file for check"):
+        load_pack(packs, "toypack")
+
+
+def test_an_unreviewed_batch_beside_a_reviewed_file_is_still_validated(packs):
+    write_labelled(packs, reviewed_by="the owner")
+    write_labelled(packs, name="fresh", case="toy-missing")
+    with pytest.raises(PackError, match=r"fresh\.yaml: case toy-missing is not a case"):
         load_pack(packs, "toypack")

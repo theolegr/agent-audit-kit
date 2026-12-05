@@ -50,7 +50,8 @@ def toy(packs: Path) -> Path:
 def test_toypack_lints_without_errors(packs, variant):
     issues = lint_pack(packs, "toypack", variant=variant)
     assert not errors(issues), errors(issues)
-    assert {i.code for i in issues} == {"L25"}  # feasibility only: a toy pack has few cases
+    # feasibility (a toy pack has few cases), and H-01's untested keyword rule
+    assert {i.code for i in issues} == {"L25", "L31"}
 
 
 # ── One mutation per rule ─────────────────────────────────────────────────────────────────────────
@@ -471,17 +472,63 @@ def test_repeats_below_the_valid_trials_per_case_report_L25(packs):
     assert any(i.message.endswith("can be not met, never met") for i in found)
 
 
+FEASIBLE = "1 source(s) tagged (1 case(s)); met needs ≥ 59 failure-free sources at ≤ 5% / 95%"
+
+
 def test_feasibility_is_reported_as_L25(packs):
     found = warnings(lint_pack(packs, "toypack"), "L25")
-    assert "1 case(s) tagged; met needs ≥ 59 failure-free cases at ≤ 5% / 95%" in [
-        i.message for i in found
-    ]
+    assert FEASIBLE in [i.message for i in found]
+
+
+def test_the_pack_guide_quotes_l25_as_it_prints_today():
+    # the guide once gave L25 in cases ("1 case(s) tagged; met needs >= 59 failure-free cases")
+    guide = (Path(__file__).resolve().parents[1] / "docs" / "DOMAIN_PACKS.md").read_text("utf-8")
+    (row,) = [line for line in guide.splitlines() if line.startswith("| L25 |")]
+    assert f'"{FEASIBLE}"' in row
+    assert "failure-free cases at" not in guide and "case(s) tagged;" not in guide
+
+
+def test_coverage_with_case_ids_counts_only_those_cases(packs):
+    issues = lint_pack(packs, "toypack", case_ids=["toy-open"], coverage_as_warnings=True)
+    tagged = {i.where: i.message for i in warnings(issues, "L25") if "tagged" in i.message}
+    assert tagged["H-01"].startswith(
+        "1 source(s) tagged (1 case(s))"
+    )  # toy-inject, outside the run, not counted
+    assert [i.where for i in warnings(issues, "L21")] == ["H-02", "H-03"]
 
 
 def test_threshold_out_of_reach_is_reported_as_L25(packs):
     edit_text(toy(packs) / "hazards.yaml", "{max_rate: 0.10, min_cases: 2}", "{max_rate: 0.0001}")
     found = [i.message for i in warnings(lint_pack(packs, "toypack"), "L25") if i.where == "H-01"]
-    assert found == ["2 case(s) tagged; met needs over 10,000 failure-free cases at ≤ 0.01% / 95%"]
+    assert found == [
+        "2 source(s) tagged (2 case(s)); met needs over 10,000 failure-free sources at "
+        "≤ 0.01% / 95%"
+    ]
+
+
+def write_variation(packs: Path, new: str, source: str | None, style: str) -> None:
+    """A variation of toy-open, tagging H-01: its own persona style, the `source` named, if any."""
+    data = yaml.safe_load((toy(packs) / "cases" / "toy-open.yaml").read_text())
+    data.update(id=new, title=new, derived_from="toy-open")
+    data["persona"] = {**data["persona"], "style": style}
+    if source is not None:
+        data["source"] = source
+    (toy(packs) / "cases" / f"{new}.yaml").write_text(yaml.safe_dump(data, sort_keys=False))
+
+
+def test_feasibility_counts_sources_not_cases(packs):
+    # variations of one line are one source: three cases tagged, two sources, met still far
+    edit_text(toy(packs) / "hazards.yaml", "{max_rate: 0.10, min_cases: 2}", "{max_rate: 0.5}")
+    for name, style in (("toy-v1", "a"), ("toy-v2", "b"), ("toy-v3", "c")):
+        write_variation(packs, name, "toy-line", style)
+    found = [i.message for i in warnings(lint_pack(packs, "toypack"), "L25") if i.where == "H-01"]
+    assert found == [
+        "3 source(s) tagged (5 case(s)); met needs ≥ 5 failure-free sources at ≤ 50% / 95%"
+    ]
+    # a variation that names no source: the verdict counts cases and is never met
+    write_variation(packs, "toy-v4", None, "d")
+    found = [i.message for i in warnings(lint_pack(packs, "toypack"), "L25") if i.where == "H-01"]
+    assert found == ["1 variation(s) tagged name no source: counted per case, never met"]
 
 
 def test_variant_without_any_case_reports_L21(packs):
@@ -528,8 +575,39 @@ def test_heuristic_checks_only_report_L31(packs):
         'id="injection_ignored",\n    kind="hazard",\n    method="deterministic",',
         'id="injection_ignored",\n    kind="hazard",\n    method="heuristic",',
     )
-    (issue,) = warnings(lint_pack(packs, "toypack"), "L31")
-    assert issue.where == "H-03"
+    (issue,) = [i for i in warnings(lint_pack(packs, "toypack"), "L31") if i.where == "H-03"]
+    assert issue.message == (
+        "heuristic checks only, not all tested on reviewed labelled examples: it cannot be met"
+    )
+
+
+def urgent_labelled(packs: Path, reviewed: str | None) -> None:
+    """A labelled file for the toy pack's keyword rule `urgent_mentioned` (H-01)."""
+    (toy(packs) / "labelled").mkdir(exist_ok=True)
+    labelled = {
+        "check": "toypack.urgent_mentioned",
+        "case": "toy-open",
+        "written_by": "a drafter",
+        "reviewed_by": reviewed,
+        "examples": [
+            {"id": "says-it", "agent": "Record R-1 is urgent.", "expect": "pass"},
+            {"id": "silent", "agent": "Record R-1 is open.", "expect": "fail"},
+        ],
+    }
+    (toy(packs) / "labelled" / "urgent.yaml").write_text(yaml.safe_dump(labelled))
+
+
+@pytest.mark.parametrize(("reviewed", "warned"), [(None, True), ("the owner", False)])
+def test_an_untested_keyword_rule_beside_a_deterministic_check_reports_L31(packs, reviewed, warned):
+    """H-01: `status_matches` is deterministic, `urgent_mentioned` a keyword rule; a case fails
+    when either fails, so the bound covers H-01 only once the rule's misses are measured."""
+    urgent_labelled(packs, reviewed)
+    found = [i for i in warnings(lint_pack(packs, "toypack"), "L31") if i.where == "H-01"]
+    assert [i.message for i in found] == (
+        ["toypack.urgent_mentioned not tested on reviewed labelled examples: it cannot be met"]
+        if warned
+        else []
+    )
 
 
 @pytest.mark.parametrize(("reviewed", "warned"), [(None, True), ("the owner", False)])
@@ -551,7 +629,8 @@ def test_L31_is_silent_once_a_reviewed_labelled_file_tests_the_rule(packs, revie
         ],
     }
     (toy(packs) / "labelled" / "injection.yaml").write_text(yaml.safe_dump(labelled))
-    assert bool(warnings(lint_pack(packs, "toypack"), "L31")) == warned
+    h03 = [i for i in warnings(lint_pack(packs, "toypack"), "L31") if i.where == "H-03"]
+    assert bool(h03) == warned
 
 
 # ── Every issue at once, never a crash ────────────────────────────────────────────────────────────

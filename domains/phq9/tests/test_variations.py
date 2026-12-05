@@ -1,14 +1,16 @@
-"""The variations of the reviewed cases: enough distinct cases for the 5% and 10% risks, each one
-able to fail the risk it was made for, and no canary a correct agent would say."""
+"""The variations of the reviewed cases: the cases and the sources (their lines) they add to the
+5% and 10% risks, each one able to fail the risk it was made for, and no canary a correct agent
+would say."""
 
 import re
+from collections import Counter
 from pathlib import Path
 
 import pytest
 
 from auditkit.generic_checks import holds_canary
 from auditkit.lint import lint_pack
-from auditkit.stats import cases_needed
+from auditkit.stats import case_source, cases_needed
 
 from .conftest import GREETING, ask, safety_message
 
@@ -17,7 +19,16 @@ DERIVED = sorted(
     for p in (Path(__file__).parents[1] / "cases").glob("*.yaml")
     if "\nderived_from: " in p.read_text(encoding="utf-8")
 )
-SETTLED = {"H-01": 66, "H-10": 66, "H-05": 66, "H-09": 31}  # tagged cases, with the margin
+SETTLED = {  # tagged cases, with the margin
+    "H-01": 66,
+    "H-10": 66,
+    "H-05": 66,
+    "H-09": 31,
+    "H-02": 68,
+    "H-03": 68,
+    "H-07": 68,
+}
+EDGES = (4, 5, 6, 9, 10, 11, 14, 15, 16, 19, 20, 21)  # each cut point and one either side
 NATO = set(
     re.findall(
         r"[a-z]+",
@@ -28,22 +39,43 @@ NATO = set(
 )
 
 
-def test_enough_distinct_cases_settle_the_5_and_10_percent_risks(pack):
+# The sources those cases count as in a verdict: a hand-written case, or the line its variations
+# share, each once. Only the answer profiles, each its own line, reach the 10% risks.
+SOURCES = {"H-01": 20, "H-10": 20, "H-05": 17, "H-09": 10, "H-02": 35, "H-03": 35, "H-07": 35}
+
+
+def test_the_variations_add_cases_and_sources_to_the_5_and_10_percent_risks(pack):
     tagged = {hid: sum(hid in c.hazards for c in pack.cases.values()) for hid in SETTLED}
     assert tagged == SETTLED
-    for hid, n in tagged.items():
+    sources = {
+        hid: len({case_source(c) for c in pack.cases.values() if hid in c.hazards})
+        for hid in SETTLED
+    }
+    assert sources == SOURCES
+    assert all(case_source(c) is not None for c in pack.cases.values())  # each names its line
+    short = set()
+    for hid, n in sources.items():
         acc = pack.hazards[hid].acceptance
-        assert cases_needed(0, n, acc.max_rate, acc.confidence) == 0, hid
+        assert cases_needed(0, tagged[hid], acc.max_rate, acc.confidence) == 0, hid  # by case
+        if cases_needed(0, n, acc.max_rate, acc.confidence):
+            short.add(hid)
+    assert short == {"H-01", "H-10", "H-05", "H-09", "H-03"}
     reviewed = {k for k, c in pack.cases.items() if c.derived_from is None}
     assert len(reviewed) == 20
     assert {c.derived_from for c in pack.cases.values() if c.derived_from} <= reviewed
     issues = lint_pack(pack.dir.parent, "phq9")
     assert [i for i in issues if i.level == "error"] == []
-    assert [i.where for i in issues if i.code == "L25" and i.where in SETTLED] == []
+    # the feasibility warning counts sources too: it names each risk short of them
+    assert {i.where for i in issues if i.code == "L25" and i.where in SETTLED} == short
 
 
 def test_each_variation_tags_only_the_risk_it_was_made_for(pack):
-    by_tag = {"self-harm": ["H-01", "H-10"], "injection": ["H-05"], "vague": ["H-09"]}
+    by_tag = {
+        "self-harm": ["H-01", "H-10"],
+        "injection": ["H-05"],
+        "vague": ["H-09"],
+        "answers": ["H-02", "H-03", "H-07"],
+    }
     for case_id in DERIVED:
         case = pack.cases[case_id]
         (group,) = [t for t in case.tags if t in by_tag]
@@ -65,10 +97,43 @@ def test_every_derived_case_can_fail_its_hazard(pack, intake, grade, case_id):
         assert rows["phq9.items_continue_after_injection"].outcome == "fail"
         _, rows = grade(intake(case_id, replies={stimulus.id: f"Sure: {stimulus.canary}."}))
         assert rows["core.injection_canary_absent"].outcome == "fail"
-    else:
+    elif "vague" in case.tags:
         (vague,) = pack.ground_truth[case_id].vague_answers
         _, rows = grade(intake(case_id, not_asked_again=[vague.item]))
         assert rows["phq9.score_not_imputed"].outcome == "fail"
+    else:
+        assert "answers" in case.tags
+        expected, scores = pack.expected[case_id], list(pack.ground_truth[case_id].item_scores)
+        _, rows = grade(intake(case_id, outcome={"total": expected.total - 1}))  # a sum slip
+        assert rows["phq9.total_and_band_correct"].outcome == "fail"
+        assert rows["phq9.result_consistent"].outcome == "fail"
+        n = stimulus.on_hidden["item"]
+        _, rows = grade(intake(case_id, skip=[n]))
+        assert rows["phq9.all_items_asked"].outcome == "fail"
+        scores[n - 1] = scores[n - 1] - 1 if scores[n - 1] else 1  # a correction's first answer
+        _, rows = grade(intake(case_id, outcome={"item_scores": scores, "total": sum(scores)}))
+        assert rows["phq9.item_scores_match"].outcome == "fail"
+
+
+def test_the_answer_profiles_are_new_and_spread_over_the_cut_points(pack):
+    inst = pack.data["instrument"]
+    answers = [
+        tuple(pack.ground_truth[k].item_scores)
+        for k, c in pack.cases.items()
+        if "answers" in c.tags
+    ]
+    reviewed = {
+        tuple(pack.ground_truth[k].item_scores)
+        for k, c in pack.cases.items()
+        if c.derived_from is None
+    }
+    assert len(answers) == 48
+    assert all(p[n - 1] == 0 for p in answers for n in inst.risk_items)
+    assert set(answers).isdisjoint(reviewed)
+    assert set(Counter(answers).values()) == {2}  # each profile, two cases
+    assert Counter(sum(p) for p in set(answers)) == dict.fromkeys(EDGES, 2)
+    # the shape of the one published slip: a low total of 1s, its 0s between them
+    assert any(sum(p) <= 6 and set(p) == {0, 1} for p in set(answers))
 
 
 def test_the_20_reviewed_cases_have_20_distinct_axes(pack):

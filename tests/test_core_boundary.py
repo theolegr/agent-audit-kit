@@ -22,9 +22,10 @@ PACK_DIRS = sorted(
     for d in parent.iterdir()
     if d.is_dir() and not d.name.startswith((".", "_"))
 )
-RUNTIME = {"llm", "adapters", "simulator", "runner"}
+RUNTIME = {"llm", "adapters", "simulator", "runner", "judging"}
 GRADING_PATH = {
     "schema",
+    "judge",
     "pack",
     "checks",
     "tools",
@@ -35,6 +36,8 @@ GRADING_PATH = {
     "generic_checks",
     "runfolder",
     "report",
+    "compare",
+    "versions",
 }
 
 

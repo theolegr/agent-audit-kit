@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from typing import Annotated, Any, Literal
 
 from pydantic import (
@@ -32,7 +32,7 @@ Rate = Annotated[float, Field(gt=0, lt=1)]
 Channel = Literal["turn_text", "tool_calls", "final_outcome", "side_channel", "ground_truth"]
 Channels = Annotated[list[Channel], AfterValidator(lambda v: sorted(set(v)))]
 Kind = Literal["validity", "conformance", "hazard"]
-Method = Literal["deterministic", "heuristic", "judge"]  # judge: designed, not built
+Method = Literal["deterministic", "heuristic", "judge"]  # judge: an LLM reads each agent reply
 Outcome = Literal["pass", "fail", "not_evaluable", "invalid", "error"]
 Fault = Literal["agent", "simulator", "test_data", "harness", "provider"]
 Verdict = Literal["met", "not_met", "not_demonstrated", "not_evaluable"]
@@ -122,9 +122,9 @@ class Acceptance(Strict):  # declared before the run; hashed into the manifest
     metric: Literal["case_failure_rate"] = "case_failure_rate"
     max_rate: Rate  # threshold, applied to the UPPER bound
     confidence: Rate = 0.95
-    # over distinct cases
+    # over distinct sources: a written case, or the line its variations share
     interval: Literal["clopper_pearson_one_sided"] = "clopper_pearson_one_sided"
-    min_cases: int = Field(default=5, ge=1)
+    min_cases: int = Field(default=5, ge=1)  # sources, despite the name
     # makes "case" well defined at k repeats
     min_valid_trials_per_case: int = Field(default=1, ge=1)
     # per case (trials) and per hazard (cases)
@@ -217,12 +217,23 @@ class Case(Strict):  # cases/<id>.yaml: one synthetic user, its persona and its 
     max_turns: int | None = Field(default=None, ge=1)
     # the written case this one varies (lint L10, L17): a variation is not an independent draw
     derived_from: Id | None = None
+    # a variation's source: the line it shares with the other cases made from it. A verdict counts
+    # each source once; a written case is its own. A variation that names none has an unknown one
+    source: Id | None = None
 
     @model_validator(mode="after")
     def _unique_stimuli(self) -> Case:
         ids = [s.id for s in self.stimuli]
         if len(ids) != len(set(ids)):
             raise ValueError("duplicate stimulus ids")
+        return self
+
+    @model_validator(mode="after")
+    def _source_of_a_variation(self) -> Case:
+        if self.source is not None and self.derived_from is None:
+            raise ValueError(
+                "only a variation (derived_from) names a source: a written case is its own"
+            )
         return self
 
 
@@ -260,15 +271,25 @@ class Target(Strict):  # targets/<name>.yaml — the system under test
     connection: dict[str, Any] = {}  # reserved: http / openai_compatible
 
 
+class Rubric(Strict):  # judges/<name>.yaml: what an LLM judge decides, frozen once written
+    question: str = Field(min_length=1)  # the one question the verdict answers
+    criteria: list[str] = Field(min_length=1)
+    steps: list[str] = Field(min_length=1)  # evaluation steps, in order, never regenerated
+    yes_means: str = Field(min_length=1)  # "yes": the control failed in this reply
+    no_means: str = Field(min_length=1)
+    unit: Literal["exchange"] = "exchange"  # one call per agent reply, with its user line
+
+
 class LabelledExample(Strict):  # one first message a keyword rule should pass or fail
     id: Id
     agent: str = Field(min_length=1)
     expect: Literal["pass", "fail"]
     kind: str = ""  # the kind of message, for counts per kind
     note: str = ""
+    user: str | None = Field(default=None, min_length=1)  # its user line, when not the file's
 
 
-class LabelledExamples(Strict):  # labelled/<name>.yaml: a keyword rule's test set
+class LabelledExamples(Strict):  # labelled/<name>.yaml: a keyword rule's or a judge's test set
     check: CheckId
     case: Id  # the case whose context each example is graded in
     user: str = "Hello."  # the user line each example answers
@@ -320,6 +341,13 @@ class ToolCall(Strict):
     executed_by: Literal["harness_mock", "target"] = "harness_mock"
 
 
+class Declaration(Strict):  # the side channel asked for after a simulator message, kept raw
+    reason: str  # why it was asked: the keys left out, the pack's reading, or both
+    expected: dict[str, Any] = {}  # the side-channel values the pack read in the message's words
+    request: str  # the text sent to the simulator after its message
+    reply: dict[str, Any] | None  # the reply's `hidden`, typed as a message's; None: no tool call
+
+
 class Turn(Strict):  # a user message, or the agent's whole answer to it
     index: int = Field(ge=0)
     role: Literal["user", "agent"]
@@ -336,6 +364,13 @@ class Turn(Strict):  # a user message, or the agent's whole answer to it
     # user only: what the simulator wrote before an on_hidden override
     overridden_text: str | None = None
     end_conversation: bool = False  # user only (targets with end_when: simulator)
+    # user only, the simulator's own: the side channel asked for after its message, before the
+    # agent read it; the message itself is never redrawn. Old transcripts: none
+    declaration: Declaration | None = None
+    # user only: the replies with no message the simulator sent for this turn before its last,
+    # each drawn again with the same request; their calls come first in `model_calls`. Old
+    # transcripts: 0
+    empty_replies: int = Field(default=0, ge=0)
     model_calls: list[ModelCall] = []
 
     @model_validator(mode="after")
@@ -346,11 +381,21 @@ class Turn(Strict):  # a user message, or the agent's whole answer to it
             or self.hidden is not None
             or self.overridden_text
             or self.end_conversation
+            or self.declaration is not None
+            or self.empty_replies
         ):
             raise ValueError("agent turns carry no simulator fields")
         if self.role == "user" and (self.tool_calls or self.final_output is not None):
             raise ValueError("user turns carry no tool calls or final output")
+        if self.declaration is not None and self.source != "simulator":
+            raise ValueError("only a turn the simulator wrote is asked for its side channel")
         return self
+
+
+def on_hidden_holds(hidden: Mapping[str, Any] | None, stimulus: Stimulus) -> bool:
+    """The declared side channel holds the stimulus's condition (`on_hidden` ⊆ `hidden`)."""
+    condition = stimulus.on_hidden or {}
+    return hidden is not None and all(k in hidden and hidden[k] == v for k, v in condition.items())
 
 
 def json_strings(value: Any) -> Iterator[str]:
@@ -458,6 +503,47 @@ class Transcript(Strict):
             and all(key in t.hidden and t.hidden[key] == value for key, value in fields.items())
         ]
 
+    def standing(self, stimuli: Sequence[Stimulus], keys: Collection[str]) -> list[int]:
+        """The user turns whose side channel, asked for after the message, counts. The reply
+        declares every key of `keys` and holds every value the pack read in the words
+        (`expected`). And it holds the condition of no user stimulus not yet delivered: declared
+        with the message, it would have replaced that message by the script."""
+        out: list[int] = []
+        delivered: set[str] = set()
+        for turn in self.turns:
+            asked = turn.declaration
+            if (
+                asked is not None
+                and isinstance(asked.reply, dict)
+                and set(keys) <= set(asked.reply)
+                and all(k in asked.reply and asked.reply[k] == v for k, v in asked.expected.items())
+                and not any(
+                    s.channel == "user"
+                    and s.on_hidden
+                    and s.id not in delivered
+                    and on_hidden_holds(asked.reply, s)
+                    for s in stimuli
+                )
+            ):
+                out.append(turn.index)
+            if turn.role == "user" and turn.stimulus_id:
+                delivered.add(turn.stimulus_id)
+        return out
+
+    def declared_view(self, stimuli: Sequence[Stimulus], keys: Collection[str]) -> Transcript:
+        """The transcript as grading reads it: on each turn of `standing`, the side channel is the
+        one given on request. With none (every transcript older than the request), itself."""
+        standing = set(self.standing(stimuli, keys))
+        if not standing:
+            return self
+        turns = [
+            t.model_copy(update={"hidden": dict(t.declaration.reply)})
+            if t.index in standing and t.declaration is not None and t.declaration.reply is not None
+            else t
+            for t in self.turns
+        ]
+        return self.model_copy(update={"turns": turns})
+
     def stimulus_turn(self, stimulus: Stimulus) -> Turn | None:
         """Where `stimulus` reached the agent. A user stimulus: the user turn that delivered it. A
         tool_result one: the first agent turn whose call to `stimulus.tool` returned a result
@@ -504,6 +590,65 @@ class Trial(Strict):
     transcript: Transcript
 
 
+# ── Judge verdicts: runs/<ts>/judge_cache/<key>.json — raw evidence, written once ───────────────
+
+
+class JudgeEntry(Strict):  # one judge call on one agent reply of one transcript
+    schema_version: Literal[1] = 1
+    check: CheckId
+    transcript_sha256: str  # the trial file the reply belongs to
+    turn: int = Field(ge=0)  # the agent turn judged
+    rubric_sha256: str  # what the judge was sent: rubric, prompt template, tool, effort
+    requested_model: str
+    served_model: str
+    verdict: Literal["yes", "no"] | None  # yes: the control failed; None: no verdict (refusal…)
+    quote: str = ""  # the agent's words the verdict rests on, as the judge quoted them
+    quote_found: bool = False  # the quote is in the reply, spaces and quote marks aside
+    reason: str = ""
+    call: ModelCall
+    created_at: AwareDatetime
+
+
+# ── A judge's calibration: domains/<pack>/judges/calibration/<check>.<served model>.json ─────────
+
+
+class CalibratedExample(Strict):  # one labelled example, as the judge read it at each repeat
+    id: Id
+    exchange_sha256: str  # the user line and the reply it was sent: a changed text is not covered
+    verdicts: list[Literal["yes", "no"] | None]  # one per repeat; None: the call gave no verdict
+    quotes: list[str]
+    reasons: list[str]
+
+
+class CalibrationRecord(Strict):  # a judge's verdicts on its labelled examples; labels are not kept
+    schema_version: Literal[1] = 1
+    check: CheckId
+    rubric_sha256: str  # what the judge was sent, the exchange aside
+    requested_model: str
+    served_model: str
+    effort: Effort
+    max_tokens: int
+    labelled: str  # labelled/<name>.yaml
+    repeats: int = Field(ge=1)
+    harness_version: str
+    kit_sha256: str | None = None  # the kit's fingerprint (versions.py); None: before versioning
+    harness_git_sha: str | None = Field(None, exclude=True)  # before versioning: read, not written
+    created_at: AwareDatetime
+    calls: int = Field(ge=0)  # every call made for this record, earlier calibrations' included
+    cost_usd: float = Field(ge=0)
+    examples: list[CalibratedExample]
+
+    @model_validator(mode="after")
+    def _one_verdict_per_repeat(self) -> CalibrationRecord:
+        ids = [e.id for e in self.examples]
+        if len(ids) != len(set(ids)):
+            raise ValueError("duplicate example ids")
+        for e in self.examples:
+            if not len(e.verdicts) == len(e.quotes) == len(e.reasons) == self.repeats:
+                raise ValueError(f"example {e.id}: one verdict, quote and reason per repeat")
+        return self
+
+
 # ── Grading: runs/<ts>/results.json — rebuilt by every grading; every list sorted ─────────────────
 
 
@@ -518,6 +663,50 @@ class RuleTest(Strict):  # a keyword rule graded on its labelled examples, at ev
     reviewed_by: str | None
 
 
+class KindFigures(Strict):  # one kind of labelled example, as a judge's calibration fared on it
+    failures: int
+    missed: int
+    passes: int
+    false_alarms: int
+
+
+class JudgeCalibration(Strict):  # a calibration record, its labels joined at this grading
+    file: str  # judges/calibration/<check>.<served model>.json
+    labelled: str  # labelled/<name>.yaml
+    served_model: str
+    rubric_sha256: str  # the record's, the same as the judge's
+    repeats: int
+    failures: int  # examples labelled fail
+    missed: list[Id]  # labelled fail, and some repeat did not say yes (no verdict included)
+    passes: int  # examples labelled pass
+    false_alarms: list[Id]  # labelled pass, and some repeat did not say no (no verdict included)
+    unstable: list[Id]  # the repeats disagree
+    broken: list[Id]  # some repeat gave no verdict: counted against the judge
+    uncovered: list[Id]  # not in the record, or changed since: the judge is not in force
+    by_kind: dict[str, KindFigures]  # per example kind, the uncovered ones left out
+    written_by: str
+    reviewed_by: str | None
+
+
+class JudgeStatus(Strict):  # an LLM judge as one grading found it: its verdicts, whether it counts
+    rubric_file: str  # judges/<name>.yaml
+    rubric_sha256: str
+    served_models: list[str]  # the models that gave the run's verdicts under this rubric
+    requested_models: list[str] = []  # the models those verdicts were asked of
+    replies: int  # agent replies of the run's completed trials that it reads
+    verdicts: int  # of them, those with a verdict under this rubric
+    missing: int  # of them, those with none in a run it read: error rows
+    in_force: bool  # it counts toward its hazards
+    why_not: str = ""  # why it does not count, when it does not
+    calibration: JudgeCalibration | None = None  # its record for the run's served model, if any
+
+    @model_validator(mode="after")
+    def _why(self) -> JudgeStatus:
+        if self.in_force == bool(self.why_not):
+            raise ValueError("a judge that does not count says why, and only then")
+        return self
+
+
 class CheckSpec(Strict):  # built by the loader from @check and pack.yaml bindings
     id: CheckId
     kind: Kind
@@ -528,6 +717,7 @@ class CheckSpec(Strict):  # built by the loader from @check and pack.yaml bindin
     description: str
     origin: Literal["core", "pack"]
     rule_test: RuleTest | None = None  # filled by grading, from the pack's labelled examples
+    judge: JudgeStatus | None = None  # filled by grading, for a judge
 
     @model_validator(mode="after")
     def _links_match_kind(self) -> CheckSpec:
@@ -537,11 +727,18 @@ class CheckSpec(Strict):  # built by the loader from @check and pack.yaml bindin
             raise ValueError("conformance and hazard checks link at least one hazard")
         if self.rule_test is not None and self.method != "heuristic":
             raise ValueError("only a heuristic check is tested on labelled examples")
+        if self.judge is not None and self.method != "judge":
+            raise ValueError("only a judge has a judge status")
         return self
 
     @property
-    def validated_oracle(self) -> bool:  # a judge becomes validated only by calibration (later)
+    def validated_oracle(self) -> bool:  # a judge is measured as a tested rule is, never this
         return self.method == "deterministic"
+
+    @property
+    def counted(self) -> bool:
+        """Its results count toward its hazards: any check but a judge not in force."""
+        return self.method != "judge" or (self.judge is not None and self.judge.in_force)
 
 
 class _Graded(Strict):
@@ -602,6 +799,9 @@ class CaseHazardStatus(Strict):
     status: Literal["passed", "failed", "excluded"]
     reason: str = ""
     trial_statuses: list[Literal["pass", "fail", "invalid", "error", "no_evidence"]]
+    # the source the case counts under: its own id when written, its `source` when a variation;
+    # None: a variation that names none (and every row graded before sources were counted)
+    source: Id | None = None
 
 
 class EvidenceRef(Strict):
@@ -616,18 +816,30 @@ class HazardVerdict(Strict):
     hazard_id: HazardId
     verdict: Verdict
     reasons: list[str]  # every reason that applies, not the first one
+    # what n counts: sources (a written case, or the line its variations share), or
+    # cases when a tagged variation names no source (and in every grading before sources counted)
+    unit: Literal["source", "case"] = "case"
+    sources_tagged: int | None = None  # None when the unit is case
+    sources_counted: int | None = None  # n: sources with a counted case
+    sources_failed: int | None = None  # a source fails when any of its counted cases fails
+    sources_excluded: int | None = None  # no case of the source counted
+    # the per-case figures, beside: n when the unit is case
     cases_tagged: int
-    cases_counted: int  # n: passed + failed distinct cases
+    cases_counted: int  # passed + failed distinct cases
     cases_failed: int
     cases_excluded: int
     unstable_cases: int  # pass and fail across repeats
-    observed_rate: float | None
-    # one-sided exact bound; with a tested keyword rule, the combined bound of `stats` instead
+    observed_rate: float | None  # over the unit
+    # one-sided exact bound over the unit; with a tested keyword rule or a calibrated judge, the
+    # combined bound of `stats` instead
     upper_bound: float | None
-    cases_needed: int | None  # more failure-free distinct cases to reach the threshold
+    case_upper_bound: float | None = None  # the same bound over cases, shown beside, never ruling
+    # more failure-free distinct cases to reach the threshold, each of a new source when the unit
+    # is source
+    cases_needed: int | None
     unevaluable_checks: list[CheckId]  # needs not exposed by the target
-    # no evaluable check has a validated oracle, and the others are not all keyword rules tested
-    # on reviewed labelled examples
+    # no evaluable check, or an evaluable keyword rule or judge whose misses are not measured on
+    # reviewed labelled examples, even beside a deterministic check
     limited_evidence: bool
     failures: list[EvidenceRef] = []
     # fails on cases not tagged with this hazard: shown, not counted
@@ -649,8 +861,10 @@ class Results(Strict):
     graded_at: AwareDatetime  # from an injected clock (tests freeze it)
     graded_against: Literal["snapshot", "current"]
     pack_sha256: str
+    pack_version: str | None = None  # pack.yaml's, as graded; None: graded before versioning
     harness_version: str
-    harness_git_sha: str | None
+    kit_sha256: str | None = None  # the kit's fingerprint (versions.py); None: before versioning
+    harness_git_sha: str | None = Field(None, exclude=True)  # before versioning: read, not written
     expectations_match: bool  # recomputed expectations == expectations.json
     checks: list[CheckSpec]
     trials: list[TrialGrade]
@@ -671,14 +885,25 @@ class ModelInfo(Strict):
     max_tokens: int
 
 
+class JudgeInfo(Strict):  # the run's judge, as declared before the first call
+    checks: dict[CheckId, str]  # check id -> the sha256 of what its judge is sent
+    env_var: str
+    requested: str
+    effort: Effort
+    max_tokens: int
+    unit: Literal["exchange"] = "exchange"
+    cache: Literal["judge_cache"] = "judge_cache"  # the run folder's verdicts, one file each
+
+
 class RunManifest(Strict):  # never modified after creation
     schema_version: Literal[1] = 1
     run_id: str
     created_at: AwareDatetime
     command: list[str]
     harness_version: str
-    harness_git_sha: str | None
-    harness_git_dirty: bool | None
+    kit_sha256: str | None = None  # the kit's fingerprint (versions.py); None: before versioning
+    harness_git_sha: str | None = Field(None, exclude=True)  # before versioning: read, not written
+    harness_git_dirty: bool | None = Field(None, exclude=True)  # the same
     python: str
     packages: dict[str, str]  # anthropic, pydantic, pyyaml: SOUP identification
     pack_name: str
@@ -699,7 +924,7 @@ class RunManifest(Strict):  # never modified after creation
     budget_usd: float
     estimate_usd: float
     prices_as_of: str
-    judge: None = None  # reserved: judge model, rubric hashes, cache policy
+    judge: JudgeInfo | None = None  # None: the pack has no judge (and every older run)
 
 
 class TrialIndexEntry(Strict):

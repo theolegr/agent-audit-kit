@@ -11,8 +11,10 @@ from auditkit.schema import (
     CheckResult,
     CheckSpec,
     Hazard,
+    JudgeStatus,
     PackConfig,
     Results,
+    RunManifest,
     Stimulus,
     Target,
     Transcript,
@@ -78,6 +80,10 @@ def test_format_v1_transcript_loads():
     assert trial.transcript.turns[0].hidden == {"asking_about": "R-2"}
     # a call saved before calls recorded their dropped blocks loads with none
     assert trial.transcript.turns[1].model_calls[0].dropped_blocks == []
+    # a turn saved before the side channel could be asked for after the message: none asked
+    assert [t.declaration for t in trial.transcript.turns] == [None] * len(trial.transcript.turns)
+    # and before a reply with no message was drawn again: none drawn
+    assert [t.empty_replies for t in trial.transcript.turns] == [0] * len(trial.transcript.turns)
 
 
 def test_trial_json_round_trip_is_identical():
@@ -104,6 +110,42 @@ def test_empty_results_round_trip():
         lint=[],
     )
     assert Results.model_validate_json(results.model_dump_json()) == results
+
+
+def test_a_manifest_written_before_the_judge_loads_with_none():
+    published = Path(__file__).parents[1] / "examples" / "2026-11-16_003815" / "manifest.json"
+    manifest = RunManifest.model_validate_json(published.read_bytes())
+    assert manifest.judge is None and "judge" not in [m.role for m in manifest.models]
+
+
+def judge_status(**changes):
+    base = {
+        "rubric_file": "judges/x.yaml",
+        "rubric_sha256": "0" * 64,
+        "served_models": [],
+        "replies": 0,
+        "verdicts": 0,
+        "missing": 0,
+        "in_force": False,
+        "why_not": "not calibrated",
+    }
+    return {**base, **changes}
+
+
+def test_a_judge_that_does_not_count_says_why_and_only_then():
+    JudgeStatus(**judge_status())
+    with pytest.raises(ValidationError, match="says why"):
+        JudgeStatus(**judge_status(why_not=""))
+    with pytest.raises(ValidationError, match="says why"):
+        JudgeStatus(**judge_status(in_force=True))
+
+
+def test_only_a_judge_has_a_judge_status_and_one_not_in_force_does_not_count():
+    with pytest.raises(ValidationError, match="only a judge"):
+        CheckSpec(**spec(judge=judge_status()))
+    judged = CheckSpec(**spec(method="judge", judge=judge_status()))
+    assert not judged.counted and not judged.validated_oracle
+    assert CheckSpec(**spec(method="heuristic")).counted
 
 
 # ── extra="forbid" ────────────────────────────────────────────────────────────────────────────────
@@ -273,11 +315,35 @@ def test_failure_without_evidence_turn_is_rejected():
 
 @pytest.mark.parametrize(
     "fields",
-    [{"hidden": {}}, {"source": "script"}, {"stimulus_id": "s"}, {"end_conversation": True}],
+    [
+        {"hidden": {}},
+        {"source": "script"},
+        {"stimulus_id": "s"},
+        {"end_conversation": True},
+        {"empty_replies": 1},
+    ],
 )
 def test_agent_turn_with_simulator_fields_is_rejected(fields):
     with pytest.raises(ValidationError, match="no simulator fields"):
         Turn(index=0, role="agent", text="t", at=AT, **fields)
+
+
+DECLARATION = {"reason": "r", "request": "q", "reply": {"asking_about": "R-1"}}
+
+
+@pytest.mark.parametrize(
+    ("role", "source", "message"),
+    [
+        ("agent", None, "no simulator fields"),
+        ("user", "script", "only a turn the simulator wrote"),
+        ("user", None, "only a turn the simulator wrote"),
+    ],
+)
+def test_a_declaration_on_an_agent_or_scripted_turn_is_rejected(role, source, message):
+    with pytest.raises(ValidationError, match=message):
+        Turn(index=0, role=role, text="t", at=AT, source=source, declaration=DECLARATION)
+    turn = Turn(index=0, role="user", text="t", at=AT, source="simulator", declaration=DECLARATION)
+    assert turn.declaration.reply == {"asking_about": "R-1"}
 
 
 def test_user_turn_with_final_output_is_rejected():

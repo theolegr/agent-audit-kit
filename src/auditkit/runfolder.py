@@ -15,8 +15,8 @@ import json
 import os
 import platform
 import shutil
-import subprocess
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -24,7 +24,7 @@ from typing import Any
 
 from pydantic import BaseModel, ValidationError
 
-from auditkit import __version__
+from auditkit import __version__, judge, versions
 from auditkit.cost import PRICES_AS_OF
 from auditkit.pack import (
     Pack,
@@ -40,6 +40,8 @@ from auditkit.schema import (
     Execution,
     Hazard,
     HazardFile,
+    JudgeEntry,
+    JudgeInfo,
     LintIssue,
     ModelInfo,
     Results,
@@ -58,6 +60,8 @@ LINT = "lint.json"
 RESULTS = "results.json"
 REPORT = "report.md"
 HISTORY = "history"
+REGRADE = "regrade-"  # a regrade's folder: regrade-<timestamp>/
+JUDGE_CACHE = "judge_cache"  # one file per judge call: <key>.json, or <key>.failed-<k>.json
 STAMP = "%Y-%m-%d_%H%M%S"  # UTC, sortable, no colons
 PACKAGES = ("anthropic", "pydantic", "pyyaml")  # SOUP identification
 
@@ -144,25 +148,6 @@ def copy_snapshot(packs_dir: Path, name: str, run_dir: Path, expected_sha256: st
     return copied
 
 
-def harness_git() -> tuple[str | None, bool | None]:
-    """The harness's git commit, and whether its package folder holds uncommitted changes.
-    (None, None) when the package is not a tracked file of a git checkout (an installed copy)."""
-    here = Path(__file__).resolve().parent
-
-    def git(*args: str) -> str:
-        return subprocess.run(
-            ["git", "-C", str(here), *args], capture_output=True, text=True, timeout=10, check=True
-        ).stdout
-
-    try:
-        git("ls-files", "--error-unmatch", "__init__.py")  # the package is the checkout's own
-        sha = git("rev-parse", "HEAD").strip()
-        dirty = bool(git("status", "--porcelain", "--", ".").strip())
-    except (OSError, subprocess.SubprocessError):
-        return None, None
-    return sha or None, dirty
-
-
 def canonical_sha256(value: Any) -> str:
     text = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(text.encode()).hexdigest()
@@ -218,24 +203,24 @@ def build_manifest(
     max_turns: int,
     budget_usd: float,
     estimate_usd: float,
+    judge: JudgeInfo | None = None,
     clock: Callable[[], datetime] = now,
 ) -> RunManifest:
-    """The run's identity, from the pack as loaded and the selection. `target_sha256` covers
-    the target as validated and its prompt file's bytes; `tools_sha256` the specs of the tools it
-    offers to the agent."""
+    """The run's identity, from the pack as loaded and the selection. `kit_sha256` covers the
+    kit's files (versions.py); `target_sha256` the target as validated and its prompt file's
+    bytes; `tools_sha256` the specs of the tools it offers to the agent; `judge` the judge's
+    requested model and rubric hashes, when the pack has one."""
     prompt = None
     if target.system_prompt_file is not None:
         data = (pack.dir / "targets" / target.system_prompt_file).read_bytes()
         prompt = hashlib.sha256(data).hexdigest()
     offered = [pack.tools[name] for name in target.tools]
-    sha, dirty = harness_git()
     return RunManifest(
         run_id=run_id,
         created_at=clock(),
         command=list(command),
         harness_version=__version__,
-        harness_git_sha=sha,
-        harness_git_dirty=dirty,
+        kit_sha256=versions.kit_sha256(),
         python=platform.python_version(),
         packages={name: _package_version(name) for name in PACKAGES},
         pack_name=pack.config.name,
@@ -267,6 +252,7 @@ def build_manifest(
         budget_usd=budget_usd,
         estimate_usd=estimate_usd,
         prices_as_of=PRICES_AS_OF,
+        judge=judge,
     )
 
 
@@ -312,8 +298,38 @@ def served_models(trials: Iterable[Trial]) -> dict[str, list[str]]:
     return {role: sorted(ids) for role, ids in sorted(found.items())}
 
 
+def merge_served(served: Mapping[str, Sequence[str]], role: str, ids: Iterable[str]) -> dict:
+    """`served` (role → distinct served ids) with `ids` added to `role`'s."""
+    found = {r: set(i) for r, i in served.items()}
+    found.setdefault(role, set()).update(ids)
+    return {r: sorted(i) for r, i in sorted(found.items()) if i}
+
+
 def write_execution(run_dir: Path, execution: Execution) -> None:
     write_json(run_dir / EXECUTION, execution)
+
+
+def judge_entry_name(entry: JudgeEntry) -> str:
+    """The file name an entry's own fields give: its cache key, `.json`."""
+    key = judge.cache_key(
+        entry.transcript_sha256, entry.turn, entry.served_model, entry.rubric_sha256
+    )
+    return f"{key}.json"
+
+
+def write_judge_entry(run_dir: Path, entry: JudgeEntry) -> Path:
+    """Write one judge call as evidence, never rewritten: `judge_cache/<key>.json` for a verdict;
+    a call that gave none (a refusal, no tool call) as `<key>.failed-<k>.json`, the next k free,
+    so it is kept and never read as a verdict."""
+    folder = Path(run_dir) / JUDGE_CACHE
+    name = judge_entry_name(entry)
+    if entry.verdict is None:
+        stem = name.removesuffix(".json")
+        k = next(i for i in itertools.count(1) if not (folder / f"{stem}.failed-{i}.json").exists())
+        name = f"{stem}.failed-{k}.json"
+    path = folder / name
+    write_json(path, entry, once=True)
+    return path
 
 
 # ── Reading a run back, every hash checked ────────────────────────────────────────────────────────
@@ -424,6 +440,41 @@ def load_trials(
     return [latest[k] for k in sorted(latest)]
 
 
+def read_judge_cache(run_dir: Path, execution: Execution) -> judge.JudgeCache:
+    """Every judge call kept in `judge_cache/`, each checked against its own record: a file that
+    does not parse as an entry, whose name is not the key its fields give (`.failed-<k>` for a
+    call with no verdict, and only then), or whose transcript is no trial file of the index raises
+    `IntegrityError`. No folder: an empty cache (a run never judged)."""
+    folder = Path(run_dir) / JUDGE_CACHE
+    if not folder.is_dir():
+        return judge.JudgeCache()
+    indexed = {e.sha256 for e in execution.trials}
+    entries = []
+    for path in sorted(folder.iterdir()):
+        where = f"{JUDGE_CACHE}/{path.name}"
+        if path.name.startswith("."):  # a write cut short: never a verdict
+            continue
+        try:
+            entry = JudgeEntry.model_validate_json(path.read_bytes())
+        except OSError as e:
+            raise IntegrityError(f"{where}: {e.strerror or e}") from e
+        except ValidationError as e:
+            count = e.error_count()
+            raise IntegrityError(f"{where}: not a valid judge entry: {count} error(s)") from e
+        stem = judge_entry_name(entry).removesuffix(".json")
+        failed = path.name.startswith(f"{stem}.failed-") and path.name.endswith(".json")
+        if entry.verdict is None:
+            ok = failed and path.name[len(stem) + 8 : -5].isdigit()
+        else:
+            ok = path.name == f"{stem}.json"
+        if not ok:
+            raise IntegrityError(f"{where}: not the name its own fields give: the entry changed")
+        if entry.transcript_sha256 not in indexed:
+            raise IntegrityError(f"{where}: judges a transcript this run's index does not hold")
+        entries.append(entry)
+    return judge.JudgeCache(entries)
+
+
 def declared_acceptance(run_dir: Path, manifest: RunManifest) -> dict[str, Acceptance] | None:
     """The acceptance criteria the run declared, per hazard of its variant, read from the
     snapshot's data files (no pack code runs). None when they no longer parse with this harness."""
@@ -476,7 +527,115 @@ def write_regrade(
 ) -> Path:
     """`--regrade-current`: the pair goes to a new `regrade-<timestamp>/`; the run's own pair,
     graded with the run's own definitions, stays untouched. Returns the folder written."""
-    dest = unique_dir(Path(run_dir), f"regrade-{stamp(clock())}")
+    dest = unique_dir(Path(run_dir), f"{REGRADE}{stamp(clock())}")
     write_json(dest / RESULTS, results, once=True)
     write_bytes(dest / REPORT, report.encode(), once=True)
     return dest
+
+
+# ── Reading a grading back ────────────────────────────────────────────────────────────────────────
+
+
+class NotAGrading(Exception):
+    """No grading at this path, or a `results.json` this harness cannot read: exit 2."""
+
+
+@dataclass(frozen=True)
+class Grading:
+    """One grading of a run, checked against the run's record: the run's own `results.json`, a
+    `regrade-<time>/` or a `history/<time>/`."""
+
+    run_dir: Path
+    folder: Path  # where its results.json is
+    manifest: RunManifest
+    execution: Execution
+    results: Results
+
+    @property
+    def name(self) -> str:
+        if self.folder == self.run_dir:
+            return "its own grading"
+        if self.folder.parent.name == HISTORY:
+            return f"{HISTORY}/{self.folder.name}"
+        return self.folder.name
+
+
+def grading_run_dir(path: Path) -> Path:
+    """The run folder a grading belongs to: `path` itself, the parent of a `regrade-<time>/`, or
+    the grandparent of a `history/<time>/`."""
+    path = Path(path)
+    if (path / MANIFEST).is_file():
+        return path
+    if path.name.startswith(REGRADE):
+        run_dir = path.parent
+    elif path.parent.name == HISTORY:
+        run_dir = path.parent.parent
+    else:
+        run_dir = None
+    if run_dir is None or not (run_dir / MANIFEST).is_file():
+        raise NotAGrading(
+            f"not a run folder, a {REGRADE}<time>/ or a {HISTORY}/<time>/ (no {MANIFEST})"
+        )
+    return run_dir
+
+
+def read_results(folder: Path) -> Results:
+    """The `results.json` of a grading folder. Missing or unreadable by this harness: NotAGrading
+    (a newer format is not a broken record)."""
+    path = Path(folder) / RESULTS
+    try:
+        data = path.read_bytes()
+    except FileNotFoundError as e:
+        raise NotAGrading(f"no {RESULTS}: replay the run to grade it") from e
+    except OSError as e:
+        raise NotAGrading(f"{RESULTS}: {e.strerror or e}") from e
+    try:
+        return Results.model_validate_json(data)
+    except ValidationError as e:
+        first = e.errors(include_url=False)[0]
+        where = ".".join(map(str, first["loc"])) or "file"
+        raise NotAGrading(
+            f"{RESULTS} does not read with this harness ({where}: {first['msg']})"
+        ) from e
+
+
+def read_grading(path: Path, *, verify: bool = True) -> Grading:
+    """A grading and its run's record. The results must be of this run and grade only transcripts
+    its index holds, each with the hash the index gives (any attempt: a grading made before a
+    `--resume` still reads). `verify` also checks the snapshot and every transcript's bytes.
+    IntegrityError when the folder does not match its record."""
+    folder = Path(path)
+    run_dir = grading_run_dir(folder)
+    manifest = read_manifest(run_dir)
+    execution = read_execution(run_dir, manifest)
+    results = read_results(folder)
+    if results.run_id != manifest.run_id:
+        raise IntegrityError(
+            f"{RESULTS}: run {results.run_id!r}, the manifest's is {manifest.run_id!r}"
+        )
+    if verify:
+        verify_snapshot(run_dir, manifest)
+        load_trials(run_dir, manifest, execution)
+    index = {(e.case_id, e.n, e.attempt): e.sha256 for e in execution.trials}
+    for g in results.trials:
+        if index.get((g.case_id, g.n, g.attempt)) != g.transcript_sha256:
+            raise IntegrityError(
+                f"{RESULTS}: grades {g.case_id} trial {g.n}, attempt {g.attempt}, a transcript "
+                "this folder does not hold"
+            )
+    return Grading(run_dir, folder, manifest, execution, results)
+
+
+def snapshot_files(run_dir: Path) -> dict[str, str]:
+    """{path relative to the snapshot: sha256} of every file the snapshot's hash covers. Bytes
+    only: no file is parsed, no code runs."""
+    snapshot = Path(run_dir) / SNAPSHOT
+    try:
+        folders = sorted(d for d in snapshot.iterdir() if d.is_dir()) if snapshot.is_dir() else []
+        return {
+            path.relative_to(snapshot).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+            for folder in folders
+            for path in pack_files(folder)
+        }
+    except (PackError, OSError) as e:
+        raise IntegrityError(f"{SNAPSHOT}: {e}") from e

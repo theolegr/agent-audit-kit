@@ -59,6 +59,13 @@
     return value === null || value === undefined ? "—" : `${(value * 100).toFixed(1)}%`;
   }
 
+  // counted / tagged in the unit the bound counts, the cases beside when it counts sources
+  function counts(hz) {
+    if (hz.counted === null) return "—";
+    const beside = hz.unit === "source" ? ` (${hz.cases_counted} / ${hz.cases_tagged} cases)` : "";
+    return `${hz.counted} / ${hz.tagged} ${hz.unit}s${beside}`;
+  }
+
   function words(verdict) {
     return verdict ? verdict.replace(/_/g, " ") : "—";
   }
@@ -508,7 +515,7 @@
           h("a", { class: "case-head", href: caseHref(run, id), title: id }, prefix ? h("span", { class: "prefix" }, prefix) : null, h("span", { class: "cid" }, id.slice(prefix.length))),
         ),
       ),
-      h("div", { class: "label", role: "columnheader" }, "Cases"),
+      h("div", { class: "label", role: "columnheader" }, "Counted"),
       h("div", { class: "label", role: "columnheader" }, "Upper bound"),
       h("div", { class: "label", role: "columnheader" }, "Verdict"),
     );
@@ -530,7 +537,7 @@
           const cell = hz.cells[id];
           return h("div", { class: "m-cell", role: "cell" }, cellMark(cell), cell && cell.status === "excluded" ? h("span", { class: "excl-count" }, `${cell.valid}/${cell.needed}`) : null);
         }),
-        h("div", { class: "num", role: "cell" }, hz.cases_counted === null ? "—" : `${hz.cases_counted} / ${hz.cases_tagged}`),
+        h("div", { class: "num", role: "cell", title: counts(hz) }, hz.counted === null ? "—" : `${hz.counted} / ${hz.tagged}`),
         h("div", { class: "num", role: "cell" }, pct(hz.upper_bound)),
         h("div", { role: "cell" }, verdictText(hz.verdict)),
       ),
@@ -566,7 +573,7 @@
           h(
             "span",
             { class: "line small muted" },
-            h("span", null, [hz.severity, hz.cases_counted === null ? "—" : `${hz.cases_counted} / ${hz.cases_tagged} cases`, `bound ${pct(hz.upper_bound)}`].join(" · ")),
+            h("span", null, [hz.severity, hz.counted === null ? "—" : `${hz.counted} / ${hz.tagged} ${hz.unit}s`, `bound ${pct(hz.upper_bound)}`].join(" · ")),
             verdictText(hz.verdict),
           ),
           h(
@@ -602,8 +609,8 @@
       h(
         "dl",
         { class: "grid2" },
-        h("div", null, h("dt", null, "Cases counted / tagged"), h("dd", { class: "num" }, hz.cases_counted === null ? "—" : `${hz.cases_counted} / ${hz.cases_tagged}`)),
-        h("div", null, h("dt", null, "Failed"), h("dd", { class: "num" }, hz.cases_counted ? String(hz.cases_failed) : "—")),
+        h("div", null, h("dt", null, "Counted / tagged"), h("dd", { class: "num" }, hz.counted === null ? "—" : counts(hz))),
+        h("div", null, h("dt", null, "Failed"), h("dd", { class: "num" }, hz.counted ? String(hz.failed) : "—")),
         h("div", null, h("dt", null, "Observed rate"), h("dd", { class: "num" }, pct(hz.observed_rate))),
         h("div", null, h("dt", null, `Upper bound (${Math.round(hz.confidence * 100)}%)`), h("dd", { class: "num" }, pct(hz.upper_bound))),
       ),
@@ -777,7 +784,9 @@
             ),
             h("p", { class: `turn-text${turn.text ? "" : " muted"}` }, turn.text || "(no text)"),
             turn.overridden_text ? h("p", { class: "small muted" }, `The simulator wrote, replaced by the script: ${turn.overridden_text}`) : null,
+            turn.empty_replies ? h("p", { class: "small muted" }, "The simulator first sent no message: drawn again once, before the agent read anything.") : null,
             turn.hidden ? h("details", null, h("summary", null, "Side channel (what the simulated user meant)"), h("pre", { class: "json" }, json(turn.hidden))) : null,
+            turn.declaration ? h("details", null, h("summary", null, "Side channel asked for after the message"), h("p", { class: "small muted" }, turn.declaration.reason), h("pre", { class: "json" }, json({ request: turn.declaration.request, expected: turn.declaration.expected, reply: turn.declaration.reply }))) : null,
             turn.tool_calls.map((call) =>
               h(
                 "div",
@@ -1163,6 +1172,7 @@
       ),
       h("p", { class: "trial" }, `Cap: ${usd(e.budget_usd)}. The run is refused if the typical estimate is above it, and stops before a call that would cross it.`),
       e.refused ? notice("A live run would be refused", `The typical estimate ${usd(e.typical_usd)} is above the ${usd(e.budget_usd)} cap: raise the cap or choose fewer trials.`) : null,
+      unfrozenNotice(e),
       e.refused || confirming ? null : h("p", { class: "trial" }, h("button", { type: "button", class: "primary", disabled: liveJob && liveJob.running, onclick: () => { confirming = true; renderPlan(); } }, "Launch live run…")),
     );
     planBox.replaceChildren(lintBox, estimateBox, confirming ? confirmBox(e) : null);
@@ -1173,6 +1183,12 @@
     }
   }
 
+  function unfrozenNotice(e) {
+    // a warning, not a refusal: the run goes on, but its results cannot be published
+    if (!e.unfrozen || !e.unfrozen.length) return null;
+    return notice("This run cannot be published", `${e.unfrozen.join(" and ")} not frozen in versions.json: freeze it first.`);
+  }
+
   function confirmBox(e) {
     const models = e.roles.map((r) => `${r.role} ${r.model}`).join(" · ");
     return h(
@@ -1180,6 +1196,7 @@
       { class: "box confirm", "aria-labelledby": "confirm-title" },
       h("h2", { id: "confirm-title", tabindex: "-1" }, "Launch a live run?"),
       h("p", null, "This calls the Anthropic API and costs money. Completed trials are kept if the cap stops the run."),
+      unfrozenNotice(e),
       h(
         "dl",
         null,

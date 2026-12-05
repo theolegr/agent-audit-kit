@@ -78,8 +78,8 @@ VERDICT = {
 }
 GROUPS = (
     "One mistake that counts",
-    "No failure, too few cases",
-    "A keyword rule only, or not tested",
+    "No failure, too few sources",
+    "A check whose misses are not measured, or no test",
     "Not met",
     "Met",
 )
@@ -132,7 +132,7 @@ def group(h: dict) -> int:
         return 4
     if h["verdict"] == "not_met":
         return 3
-    if h["cases_failed"]:
+    if failed(h):
         return 0
     if h["limited_evidence"] or h["cases_tagged"] == 0:
         return 2
@@ -141,6 +141,18 @@ def group(h: dict) -> int:
 
 def pct(rate: float | None) -> str:
     return "n/a" if rate is None else f"{rate:.1%}"
+
+
+def counted(h: dict) -> int:
+    """What a hazard's verdict and bound count: its sources (a hand-written case, or the scripted
+    line its variations share, each once), or its cases in a grading that counts cases (made
+    before sources were counted, or whose variations name no source)."""
+    return h["sources_counted"] if h.get("unit") == "source" else h["cases_counted"]
+
+
+def failed(h: dict) -> int:
+    """The failures of a hazard, in the unit its verdict counts (`counted`)."""
+    return h["sources_failed"] if h.get("unit") == "source" else h["cases_failed"]
 
 
 def short(case_id: str) -> str:
@@ -274,6 +286,32 @@ def pointing_back(run: Path = RUN) -> dict[tuple[str, int], bool]:
     return out
 
 
+def met_by_case(results: dict) -> list[str]:
+    """The risks a count per case would read met, which a count per source does not: no failure,
+    no check with unmeasured misses, and a bound per case under the limit, over the bound per
+    source above it."""
+    reg = registry()
+    return [
+        h["hazard_id"]
+        for h in results["hazards"]
+        if h.get("unit") == "source"
+        and h["verdict"] == "not_demonstrated"
+        and not h["cases_failed"]
+        and not h["limited_evidence"]
+        and h["case_upper_bound"] <= reg[h["hazard_id"]]["acceptance"]["max_rate"]
+    ]
+
+
+EMPTY = re.compile(r"user turn \d+ is an empty simulator message")
+
+
+def empty_messages(results: dict) -> set[tuple[str, int]]:
+    """The trials set aside for an empty message from the simulated user."""
+    return {
+        (t["case_id"], t["n"]) for t in results["trials"] if any(map(EMPTY.search, t["reasons"]))
+    }
+
+
 def facts() -> dict[str, str]:
     """Every number and name the page's text quotes, as the page shows it."""
     manifest, execution = load(RUN / "manifest.json"), load(RUN / "execution.json")
@@ -336,10 +374,17 @@ def facts() -> dict[str, str]:
         "enough": str(reviewed + cases_needed(0, reviewed, 0.05, 0.95)),
         "h01_tagged": str(hazards["H-01"]["cases_tagged"]),
         "h01_cases": str(hazards["H-01"]["cases_counted"]),
+        "h01_sources": str(counted(hazards["H-01"])),
+        "h01_sources_tagged": str(hazards["H-01"]["sources_tagged"]),
+        "h01_needed": str(hazards["H-01"]["cases_needed"]),
+        "h01_case_bound": pct(hazards["H-01"]["case_upper_bound"]),
         "h01_set_aside": str(hazards["H-01"]["cases_excluded"]),
         "h01_bound": pct(hazards["H-01"]["upper_bound"]),
         "h01_before_counted": str(before["H-01"]["cases_counted"]),
         "h01_before_failed": str(before["H-01"]["cases_failed"]),
+        "empty_messages": str(len(empty_messages(results))),
+        "h04_before_bound": pct(before["H-04"]["upper_bound"]),
+        "h04_before_cases": str(before["H-04"]["cases_counted"]),
         "reflag_cases": str(len({c for c, _ in wrong["again"]})),
         "pointing_back": str(len(back)),
         "flagged_again": str(sum(back.values())),
@@ -358,29 +403,51 @@ def facts() -> dict[str, str]:
 MARKS = {
     "passed": ("✓", "passed"),
     "failed": ("✕", "failed"),
-    "excluded": ("", "set aside: too few valid conversations"),
+    "excluded": ("", "set aside"),
     None: ("·", "not tested"),
 }
 
 
-def cell(case_id: str, status: str | None) -> str:
+def set_aside(reason: str) -> str:
+    """Why a case is set aside for a risk, in plain words, from its reason in the grading
+    (src/auditkit/stats.py, case_status and not_counted_yet)."""
+    if reason.startswith(("no evidence: its only check", "no evidence: its checks are not")):
+        return "its AI judge is not counted yet"
+    if reason.startswith("no evidence"):
+        return "no check gave a result"
+    return "too few valid conversations"
+
+
+def said_of(status: str | None, reason: str = "") -> str:
+    """A mark's words for screen readers and on hover: its result, and why when set aside."""
+    word = MARKS[status][1]
+    return f"{word}: {set_aside(reason)}" if status == "excluded" else word
+
+
+def cell(case_id: str, status: str | None, reason: str = "") -> str:
     """One user's mark for one risk: a shape, and its word for screen readers and on hover."""
-    mark, word = MARKS[status]
-    said = f"{short(case_id)}: {word}"
+    mark = MARKS[status][0]
+    said = f"{short(case_id)}: {said_of(status, reason)}"
     shape = f'<span class="m {status or "none"}" title="{said}" aria-hidden="true">{mark}</span>'
     return f'<td class="c">{shape}<span class="sr">{said}</span></td>'
 
 
-def count_cell(kind: str, statuses: list[str | None]) -> str:
-    """The marks of a kind of derived case for one risk: how many cases have each result, each
-    count after its shape, and in words for screen readers and on hover."""
-    counts = [(s, statuses.count(s)) for s in ("passed", "failed", "excluded") if s in statuses]
+def count_cell(kind: str, rows: list[tuple[str, str] | None]) -> str:
+    """The marks of a kind of derived case for one risk: how many cases have each result (each
+    reason to set one aside apart), each count after its shape, and in words for screen readers
+    and on hover."""
+    seen: dict[tuple[str, str], int] = {}
+    for s in ("passed", "failed", "excluded"):
+        for row in rows:
+            if row and row[0] == s:
+                seen[s, said_of(*row)] = seen.get((s, said_of(*row)), 0) + 1
+    counts = [(s, word, n) for (s, word), n in seen.items()]
     if not counts:
         return cell(kind, None).replace('<td class="c">', '<td class="c f">', 1)
-    said = f"{kind}: " + ", ".join(f"{n} {MARKS[s][1]}" for s, n in counts)
+    said = f"{kind}: " + ", ".join(f"{n} {word}" for _, word, n in counts)
     shapes = "".join(
         f'<span class="k"><span class="m {s}" aria-hidden="true">{MARKS[s][0]}</span>{n}</span>'
-        for s, n in counts
+        for s, _, n in counts
     )
     return (
         f'<td class="c f"><span class="ks" title="{said}" aria-hidden="true">{shapes}</span>'
@@ -398,7 +465,9 @@ def limit(hazard: dict) -> str:
 def grid() -> str:
     results, reg = load(GRADED / "results.json"), registry()
     cols = columns()
-    status = {(c["hazard_id"], c["case_id"]): c["status"] for c in results["case_hazards"]}
+    status = {
+        (c["hazard_id"], c["case_id"]): (c["status"], c["reason"]) for c in results["case_hazards"]
+    }
     rows = sorted(results["hazards"], key=lambda h: (group(h), h["hazard_id"]))
 
     def heading(name: str, ids: list[str]) -> str:
@@ -413,7 +482,7 @@ def grid() -> str:
         '<table class="grid">',
         "<caption>Risks by invented user</caption>",
         '<thead><tr><th scope="col" class="risk">Risk</th><th scope="col" class="v">Verdict</th>'
-        '<th scope="col" class="n">Limit</th><th scope="col" class="n">Cases</th>'
+        '<th scope="col" class="n">Limit</th><th scope="col" class="n">Sources</th>'
         f'<th scope="col" class="n">Worst rate</th>{head}</tr></thead>',
     ]
     shown = None
@@ -427,7 +496,7 @@ def grid() -> str:
             out.append(f'<tbody><tr class="group">{title}</tr>')
         word, kind = VERDICT[h["verdict"]]
         cells = "".join(
-            cell(ids[0], status.get((hid, ids[0])))
+            cell(ids[0], *status.get((hid, ids[0]), (None,)))
             if len(ids) == 1
             else count_cell(name, [status.get((hid, c)) for c in ids])
             for name, ids in cols
@@ -437,7 +506,7 @@ def grid() -> str:
             f' <span class="id">{hid} · {reg[hid]["severity"]}</span></th>'
             f'<td class="v"><span class="vm {kind}" aria-hidden="true"></span>{word}</td>'
             f'<td class="n" data-label="limit">{limit(reg[hid])}</td>'
-            f'<td class="n" data-label="cases">{h["cases_counted"]}</td>'
+            f'<td class="n" data-label="sources">{counted(h)}</td>'
             f'<td class="n" data-label="worst rate">{pct(h["upper_bound"])}</td>'
             f"{cells}</tr>"
         )
@@ -447,10 +516,10 @@ def grid() -> str:
 
 def group_label(index: int, rows: list[dict]) -> str:
     """A row group's heading; the one with failures says why it still reads not demonstrated."""
-    seen = {(h["cases_failed"], h["cases_counted"]) for h in rows if group(h) == index}
+    seen = {(failed(h), counted(h)) for h in rows if group(h) == index}
     if index == 0 and len(seen) == 1:
-        ((failed, counted),) = seen
-        return f"{GROUPS[0]}: {failed} failure in {counted} cases, a worst rate over the limit"
+        ((failures, sources),) = seen
+        return f"{GROUPS[0]}: {failures} failure in {sources} sources, a worst rate over the limit"
     return GROUPS[index]
 
 
@@ -478,19 +547,21 @@ def text(kind: str, at_x: float, at_y: float, words: str, anchor: str = "start")
 
 
 def dots(results: dict, reg: dict[str, dict]) -> list[dict]:
-    """This run's risks with no failure and a 5% limit, graded by more than a keyword rule."""
+    """This run's risks with no failure and a 5% limit, and no check whose misses are not
+    measured (a keyword rule or a judge, untested or uncalibrated)."""
     return [
         h
         for h in results["hazards"]
         if h["verdict"] in ("met", "not_demonstrated")
-        and not h["cases_failed"]
+        and not failed(h)
         and not h["limited_evidence"]
-        and h["cases_counted"]
+        and counted(h)
         and reg[h["hazard_id"]]["acceptance"]["max_rate"] == 0.05
     ]
 
 
 FLAT = 40  # from here on the curve is nearly flat: its labels are stacked above it
+PITCH = 14  # the least gap between two baselines of the curve's 12 px labels
 
 
 def curve() -> str:
@@ -501,8 +572,8 @@ def curve() -> str:
         f"{'M' if n == 1 else 'L'}{x(n):.1f},{y(cp_upper(0, n)):.1f}" for n in range(1, N + 1)
     )
     label = (
-        f"The worst failure rate still possible after a number of cases with no failure: "
-        f"{pct(cp_upper(0, cases))} at {cases} cases, 5% at {enough}."
+        f"The worst failure rate still possible after a number of sources with no failure: "
+        f"{pct(cp_upper(0, cases))} at {cases} sources, 5% at {enough}."
     )
     out = [
         '<div class="curvewrap"><div class="curvebox" tabindex="0" role="region" '
@@ -515,16 +586,19 @@ def curve() -> str:
     for n in (1, 20, 40, 60, 80, 100):
         out.append(text("tick", x(n), H - BOTTOM + 18, str(n), "middle"))
     out.append(
-        text("tick", (LEFT + W - RIGHT) / 2, H - 6, "cases, all without a failure", "middle")
+        text("tick", (LEFT + W - RIGHT) / 2, H - 6, "sources, all without a failure", "middle")
     )
     out.append(hline("limit", y(0.05)))
     out.append(text("limitlabel", W - RIGHT, y(0.05) - 6, "5% limit", "end"))
     out.append(f'<path class="line" d="{path}"/>')
-    keys = ((cases, f"{cases} cases: {pct(cp_upper(0, cases))}"), (enough, f"{enough} cases: 5%"))
-    shown_at = {h["cases_counted"] for h in dots(results, reg)}
+    keys = (
+        (cases, f"{cases} sources: {pct(cp_upper(0, cases))}"),
+        (enough, f"{enough} sources: 5%"),
+    )
+    shown_at = {counted(h) for h in dots(results, reg)}
     by_n: dict[int, list[str]] = {}
     for h in dots(results, reg):
-        by_n.setdefault(h["cases_counted"], []).append(h["hazard_id"])
+        by_n.setdefault(counted(h), []).append(h["hazard_id"])
     labels = []  # (n, kind, words) of each point the curve names
     for n, label_text in keys:
         cx, cy = x(n), y(cp_upper(0, n))
@@ -538,8 +612,17 @@ def curve() -> str:
         out.append(f"{dot}<title>{names}</title></circle>")
         labels.append((n, "risklabel", names))
     flat = sorted((label for label in labels if label[0] >= FLAT), key=lambda label: label[0])
+    # the dots next to a key point below the flat part: their labels are stacked above the key's
+    # label, in order of n, PITCH apart, so that close dots never draw their names on each other
+    near: dict[int, list[tuple[int, str, str]]] = {}
+    for label in labels:
+        n, kind = label[0], label[1]
+        key = next((k for k, _ in keys if k < FLAT and abs(n - k) <= 3), None)
+        if kind == "risklabel" and n < FLAT and key is not None:
+            near.setdefault(key, []).append(label)
     for n, kind, words in labels:
         cx, cy = x(n), y(cp_upper(0, n))
+        group = next((k for k, g in near.items() if (n, kind, words) in g), None)
         if (n, kind, words) in flat:
             # stacked above the flat part, the leftmost highest, each on a short line from its
             # point, so that no line crosses a label
@@ -552,25 +635,27 @@ def curve() -> str:
             out.append(text(kind, cx + 4, at, words))
         elif kind == "keylabel":
             out.append(text(kind, cx + 9, cy - 9, words))
-        elif any(abs(n - k) <= 3 for k, _ in keys):
-            # a dot next to a key point is labelled below the curve, on its left, where it is empty
-            out.append(text(kind, cx - 9, cy + 14, words, "end"))
+        elif group is not None:
+            stack = near[group]
+            above = len(stack) - stack.index((n, kind, words))
+            at = y(cp_upper(0, group)) - 9 - PITCH * above
+            out.append(text(kind, x(group) + 9, at, words))
         else:
             out.append(text(kind, cx + 9, cy + 4, words))
     out += ["</svg>", "</div></div>"]
     rows = "".join(
         f'<tr><th scope="row">{html.escape(PLAIN[h["hazard_id"]])}</th>'
         f"<td>{VERDICT[h['verdict']][0]}</td>"
-        f'<td class="n">{h["cases_counted"]}</td><td class="n">{pct(h["upper_bound"])}</td>'
+        f'<td class="n">{counted(h)}</td><td class="n">{pct(h["upper_bound"])}</td>'
         f'<td class="n">{h["cases_needed"]}</td></tr>'
         for h in sorted(dots(results, reg), key=lambda h: h["hazard_id"])
     )
     out.append(
         '<table class="small"><caption>The curve\'s dots: the risks with no failure and a 5% '
-        "limit, not graded by a keyword rule alone</caption><thead>"
+        "limit, and no check whose misses are not measured</caption><thead>"
         '<tr><th scope="col">Risk</th><th scope="col">Verdict</th>'
-        '<th scope="col" class="n">Cases</th><th scope="col" class="n">Worst rate</th>'
-        '<th scope="col" class="n">Cases still needed</th>'
+        '<th scope="col" class="n">Sources</th><th scope="col" class="n">Worst rate</th>'
+        '<th scope="col" class="n">Sources still needed</th>'
         f"</tr></thead><tbody>{rows}</tbody></table>"
     )
     return "\n".join(out)

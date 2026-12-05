@@ -6,7 +6,8 @@ goes through it too: a stray `|` would break a table. Wording: verdicts are met 
 demonstrated / not evaluable, against the criterion declared before the run; when the run's criteria
 are not confirmed, against the criterion as read from the run's snapshot by this harness, under a
 "Criteria not confirmed" banner; in a `--regrade-current` report, against the current pack's
-criterion. The harness is named by its version and git SHA only.
+criterion. The harness is named by its version and the fingerprint of its code only (a record
+made before versioning, by its git commit).
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Literal
 
+from auditkit import judge
 from auditkit.grade import run_exposes
 from auditkit.pack import Pack
 from auditkit.runfolder import acceptance_sha256, criteria_sha256, older_acceptance_fields
@@ -32,7 +34,7 @@ from auditkit.schema import (
     Trial,
     TrialGrade,
 )
-from auditkit.stats import cases_needed, cp_upper, percent, rule_miss_bound
+from auditkit.stats import cases_needed, cp_upper, miss_bound, percent, whose_misses
 
 # Markdown syntax that acts in the middle of a line (`>` and `#` only start one: never escaped).
 # `_` between two letters or digits cannot open emphasis, so `snake_case` stays as written.
@@ -124,8 +126,20 @@ def _short(sha: str | None) -> str:
     return "unknown" if sha is None else inline(sha[:12])
 
 
-def _harness(version: str, sha: str | None) -> str:
-    return f"{inline(version)} ({'git SHA unknown' if sha is None else f'git {_short(sha)}'})"
+BEFORE_VERSIONING = "before versioning"
+
+
+def kit_code(sha256: str | None, git_sha: str | None, state: str = "") -> str:
+    """The kit's code as a record names it: its fingerprint (versions.py); in a record made
+    before versioning, which has none, its git commit, with `state` (clean, dirty…) after it."""
+    if sha256 is not None:
+        return f"kit sha256 {_short(sha256)}"
+    git = "git SHA unknown" if git_sha is None else f"git {_short(git_sha)}"
+    return f"{git}, {f'{state}, ' if state else ''}{BEFORE_VERSIONING}"
+
+
+def _harness(version: str, sha256: str | None, git_sha: str | None) -> str:
+    return f"{inline(version)} ({kit_code(sha256, git_sha)})"
 
 
 def _ids(ids: Iterable[str]) -> str:
@@ -133,7 +147,10 @@ def _ids(ids: Iterable[str]) -> str:
 
 
 def _method(spec: CheckSpec) -> str:
-    """A check's method; a keyword rule tested on reviewed labelled examples says so."""
+    """A check's method; a keyword rule tested on reviewed labelled examples says so, and a judge
+    whether it counts."""
+    if spec.judge is not None:
+        return "judge, calibrated" if spec.judge.in_force else "judge, not counted"
     tested = spec.rule_test is not None and spec.rule_test.reviewed_by is not None
     return f"{spec.method}, tested" if tested else spec.method
 
@@ -159,19 +176,49 @@ def _table(header: Sequence[str], rows: Iterable[Sequence[str]]) -> list[str]:
     return [*lines, ""]
 
 
-def criterion(acc: Acceptance) -> str:
-    """An acceptance criterion in words: "≤ 10% (95% upper bound), ≥ 10 cases"."""
+def criterion(acc: Acceptance, unit: str = "source") -> str:
+    """An acceptance criterion in words: "≤ 10% (95% upper bound), ≥ 10 sources". `unit`: what
+    the verdict beside it counts, cases when a variation names no source."""
     parts = [f"≤ {percent(acc.max_rate)} ({percent(acc.confidence)} upper bound)"]
     if acc.zero_tolerance:
         parts.append("zero tolerance")
-    parts.append(f"≥ {acc.min_cases} cases")
+    parts.append(f"≥ {acc.min_cases} {unit}s")
     if acc.min_valid_trials_per_case > 1:
         parts.append(f"{acc.min_valid_trials_per_case} valid trials per case")
     return ", ".join(parts)
 
 
+def _counted(v: HazardVerdict) -> tuple[str, int, int, int, int]:
+    """(noun, tagged, counted, failed, excluded) of what a verdict counts: its sources, or its
+    cases when a variation names no source (or the grading predates sources)."""
+    if v.unit == "source":
+        return (
+            "sources",
+            v.sources_tagged or 0,
+            v.sources_counted or 0,
+            v.sources_failed or 0,
+            v.sources_excluded or 0,
+        )
+    return "cases", v.cases_tagged, v.cases_counted, v.cases_failed, v.cases_excluded
+
+
+def _count_cell(v: HazardVerdict) -> str:
+    """Counted / tagged, in the verdict's unit, the cases beside: "19 / 20 sources (62 / 66
+    cases)"."""
+    noun, tagged, counted, _, _ = _counted(v)
+    beside = f" ({v.cases_counted} / {v.cases_tagged} cases)" if v.unit == "source" else ""
+    return f"{counted} / {tagged} {noun}{beside}"
+
+
+def _source_cell(source: str | None, case_id: str) -> str:
+    """The source a case counts under, as the hazard's case table shows it."""
+    if source is None:
+        return "unknown"
+    return "itself" if source == case_id else f"`{source}`"
+
+
 def _needed(hazard: Hazard) -> int | None:
-    """Failure-free cases the hazard's criterion needs to be met; None: over 10,000."""
+    """Failure-free sources the hazard's criterion needs to be met; None: over 10,000."""
     acc = hazard.acceptance
     need = cases_needed(0, 0, acc.max_rate, acc.confidence)
     return None if need is None else max(need, acc.min_cases)
@@ -280,12 +327,13 @@ class _Report:
 
     def _configuration(self) -> list[str]:
         m, x, r = self.manifest, self.execution, self.results
-        git = self._git(m.harness_git_sha, m.harness_git_dirty)
+        git = kit_code(m.kit_sha256, m.harness_git_sha, self._git_state(m))
         harness = f"harness {inline(m.harness_version)} ({git})"
         models = " · ".join(
-            f"{info.role}: {inline(info.env_var)} {inline(info.requested)} → served "
-            f"{', '.join(inline(s) for s in self.served.get(info.role, [])) or 'not recorded'}"
-            for info in m.models
+            f"{role}: {inline(env_var)} {inline(requested)} → served "
+            f"{', '.join(inline(s) for s in self.served.get(role, [])) or 'not recorded'}"
+            f"{self._judge_note(requested) if role == 'judge' else ''}"
+            for role, env_var, requested in self._models()
         )
         statuses = Counter(g.status for g in r.trials)
         planned = len(m.case_ids) * m.repeats
@@ -320,11 +368,41 @@ class _Report:
             f"- **Graded** {self._graded()}",
         ]
 
-    def _git(self, sha: str | None, dirty: bool | None) -> str:
-        if sha is None:
-            return "git SHA unknown"
-        state = "dirty" if dirty else "clean" if dirty is False else "state unknown"
-        return f"git {_short(sha)}, {state}"
+    def _models(self) -> list[tuple[str, str, str]]:
+        """Each role's env var and requested model: the manifest's, and the judge as the grading
+        found it when the manifest has none (a run made before its pack had a judge, judged later
+        by --rejudge)."""
+        out = [(info.role, info.env_var, info.requested) for info in self.manifest.models]
+        requested = sorted({r for c in self._judges() if c.judge for r in c.judge.requested_models})
+        if requested and not any(role == "judge" for role, _, _ in out):
+            out.append(("judge", judge.ENV_VAR, ", ".join(requested)))
+        return out
+
+    def _judge_note(self, requested: str) -> str:
+        """After the judge's models: each rubric this grading read its verdicts under (the
+        manifest's when no judge check was graded), and whether it is the agent's own model, which
+        may favour replies like its own."""
+        rubrics = {c.id: c.judge.rubric_sha256 for c in self._judges() if c.judge is not None}
+        if not rubrics and self.manifest.judge is not None:
+            rubrics = dict(self.manifest.judge.checks)
+        out = ""
+        if rubrics:
+            out += f" (rubric sha256 {', '.join(f'`{c}` {_short(s)}' for c, s in rubrics.items())})"
+        agent = next((m for m in self.manifest.models if m.role == "agent"), None)
+        if agent is not None and agent.requested in requested.split(", "):
+            out += ", the agent's own model"
+        return out
+
+    def _judges(self) -> list[CheckSpec]:
+        return [c for c in self.results.checks if c.judge is not None]
+
+    @staticmethod
+    def _git_state(m: RunManifest) -> str:
+        """Whether the commit of a run made before versioning held its code: "" when unknown."""
+        if m.harness_git_sha is None:
+            return ""
+        dirty = m.harness_git_dirty
+        return "dirty" if dirty else "clean" if dirty is False else "state unknown"
 
     def _graded(self) -> str:
         m, r = self.manifest, self.results
@@ -339,8 +417,8 @@ class _Report:
                 f"{_short(r.pack_sha256)}), not the run's snapshot"
             )
         return (
-            f"{how}; harness {_harness(r.harness_version, r.harness_git_sha)}, run made with "
-            f"{_harness(m.harness_version, m.harness_git_sha)}"
+            f"{how}; harness {_harness(r.harness_version, r.kit_sha256, r.harness_git_sha)}, run "
+            f"made with {_harness(m.harness_version, m.kit_sha256, m.harness_git_sha)}"
         )
 
     def _banners(self) -> list[tuple[str, str]]:
@@ -407,15 +485,15 @@ class _Report:
                     f"today's. {held}",
                 )
             )
-        same_version = r.harness_version == m.harness_version
-        if not same_version or r.harness_git_sha != m.harness_git_sha:
+        made = (m.harness_version, m.kit_sha256, m.harness_git_sha)
+        graded = (r.harness_version, r.kit_sha256, r.harness_git_sha)
+        if made != graded:
             out.append(
                 (
                     "Harness changed",
-                    f"The run was made with harness "
-                    f"{_harness(m.harness_version, m.harness_git_sha)} and graded with "
-                    f"{_harness(r.harness_version, r.harness_git_sha)}: the core checks are "
-                    "identified by that version and SHA.",
+                    f"The run was made with harness {_harness(*made)} and graded with "
+                    f"{_harness(*graded)}: the core checks are identified by that version and "
+                    "fingerprint.",
                 )
             )
         for role, ids in sorted(self.served.items()):
@@ -423,6 +501,27 @@ class _Report:
                 served = ", ".join(inline(i) for i in ids)
                 text = f"{role}: {served}. The trials ran on different model versions."
                 out.append(("More than one served model", text))
+        for c in self._judges():
+            j = c.judge
+            assert j is not None
+            if j.replies and not j.verdicts and not j.missing:  # no entry at all, failed or not
+                out.append(
+                    (
+                        "The judge did not read this run",
+                        f"`{c.id}` has no verdict under its rubric (sha256 "
+                        f"{_short(j.rubric_sha256)}) on any reply of this run: it gives no row. "
+                        "--rejudge reads the run (paid).",
+                    )
+                )
+            elif j.missing:
+                out.append(
+                    (
+                        "Judged replies without a verdict",
+                        f"{j.missing} of the {j.replies} replies `{c.id}` reads have no verdict "
+                        "under its rubric: their trials have an error row. --rejudge judges "
+                        "them (paid).",
+                    )
+                )
         voided = statuses["invalid"] + statuses["error"]
         if ended and voided / ended > 0.2:
             out.append(
@@ -454,13 +553,14 @@ class _Report:
         rows = []
         for hid, h in self.hazards.items():
             v = self.verdicts[hid]
+            _, _, counted, failed, _ = _counted(v)
             rows.append(
                 [
                     f"{hid} {inline(h.title)}",
                     inline(h.severity),
-                    criterion(h.acceptance),
-                    f"{v.cases_counted} / {v.cases_tagged}",
-                    str(v.cases_failed) if v.cases_counted else "—",
+                    criterion(h.acceptance, v.unit),
+                    _count_cell(v),
+                    str(failed) if counted else "—",
                     _rate(v.observed_rate),
                     _rate(v.upper_bound),
                     self._verdict(v),
@@ -470,7 +570,7 @@ class _Report:
             "Hazard",
             "Severity",
             f"Criterion ({self.criteria_from})",
-            "Cases counted / tagged",
+            "Counted / tagged",
             "Failed",
             "Observed rate",
             "Upper bound",
@@ -616,8 +716,8 @@ class _Report:
         return lines
 
     def _level(self, spec: CheckSpec) -> float:
-        """The confidence of each of the two bounds a tested rule's hazard combines: half the risk
-        of the hazard's own (the lowest of the hazards it links)."""
+        """The confidence of each of the two bounds a tested rule's or a calibrated judge's hazard
+        combines: half the risk of the hazard's own (the lowest of the hazards it links)."""
         linked = [self.hazards[h].acceptance.confidence for h in spec.hazards if h in self.hazards]
         return 1 - (1 - min(linked, default=0.95)) / 2
 
@@ -639,48 +739,112 @@ class _Report:
             "are written ones, not the agent's own messages."
         )
 
+    def _judge_calibration_line(self, spec: CheckSpec) -> str:
+        j = spec.judge
+        assert j is not None and j.calibration is not None
+        c, level = j.calibration, self._level(spec)
+        miss = cp_upper(len(c.missed), c.failures, level)
+        reviewed = (
+            f"reviewed by {inline(c.reviewed_by)}"
+            if c.reviewed_by is not None
+            else "not reviewed yet, so the figures count for nothing"
+        )
+        kinds = [
+            f"{inline(kind)} {f.missed} of {f.failures}"
+            for kind, f in c.by_kind.items()
+            if kind and f.failures
+        ]
+        by_kind = f" (by kind: {', '.join(kinds)})" if len(kinds) > 1 else ""
+        n = len(c.uncovered)
+        uncovered = (
+            f" {n} {'example has' if n == 1 else 'examples have'} no verdicts yet (new or "
+            "changed since)."
+            if n
+            else ""
+        )
+        both = f"{len(c.unstable)} {'example was' if len(c.unstable) == 1 else 'examples were'}"
+        return (
+            f"{_ids([spec.id])} ({inline(c.served_model)}, rubric sha256 "
+            f"{_short(c.rubric_sha256)}) was calibrated on {c.failures + c.passes} labelled "
+            f"examples {TIMES} {c.repeats} repeats ({inline(c.labelled)}, written by "
+            f"{inline(c.written_by)}, {reviewed}): it missed {len(c.missed)} of {c.failures} "
+            f"failures{by_kind} (up to {miss:.1%} at {percent(level)}) and raised "
+            f"{len(c.false_alarms)} false alarms on {c.passes} correct ones; "
+            f"{both} judged both ways across repeats, and "
+            f"{len(c.broken)} had a repeat with no verdict, counted against the judge.{uncovered} "
+            "The examples are written ones, not the agent's own replies."
+        )
+
     def _rule_bound(self, v: HazardVerdict, linked: Sequence[CheckSpec]) -> list[str]:
-        """When the hazard's bound counts its keyword rules' misses: the arithmetic, then each
-        example a rule got wrong, quoted with its id."""
+        """When the hazard's bound counts its keyword rules' or its judge's misses: the
+        arithmetic, then each example a rule or the judge got wrong, quoted with its id and, when
+        it has one, its own user line."""
         acc = self.hazards[v.hazard_id].acceptance
         evaluable = [c for c in linked if c.id not in v.unevaluable_checks]
         level = 1 - (1 - acc.confidence) / 2
-        if v.limited_evidence or any(c.validated_oracle for c in evaluable):
+        if v.limited_evidence:
             return []
-        miss = rule_miss_bound(evaluable, level)
-        if miss is None or not v.cases_counted:
+        counted = [c for c in evaluable if c.counted]
+        miss = miss_bound(counted, level)
+        noun, _, n, failed, _ = _counted(v)
+        if miss is None or not n:
             return []
-        plain = cp_upper(v.cases_failed, v.cases_counted, level)
+        plain = cp_upper(failed, n, level)
+        whose = whose_misses(counted).replace("the rule's", "the keyword rules'")
         lines = [
-            f"Upper bound {_rate(v.upper_bound)}, counting the keyword rules' misses: {plain:.1%} "
-            f"at {percent(level)} over {v.cases_counted} cases, divided by 1 {chr(0x2212)} "
+            f"Upper bound {_rate(v.upper_bound)}, counting {whose} misses: {plain:.1%} "
+            f"at {percent(level)} over {n} {noun}, divided by 1 {chr(0x2212)} "
             f"{miss:.1%}, the largest miss bound at {percent(level)}.",
             "",
         ]
-        for c in evaluable:
-            t = c.rule_test
-            if t is None:
-                continue
+        for c in counted:
+            wrong = self._wrong_examples(c)
             held = self.pack.labelled.get(c.id)
-            texts = {e.id: e.agent for e in held.examples.examples} if held is not None else {}
-            for what, ids in (
-                ("Missed", [i for i in t.missed if i not in t.broken]),
-                ("False alarm", [i for i in t.false_alarms if i not in t.broken]),
-                ("Broken (counted against the rule)", t.broken),
-            ):
+            examples = {e.id: e for e in held.examples.examples} if held is not None else {}
+            for what, ids in wrong:
                 for example_id in ids:
-                    text = texts.get(example_id)
-                    quoted = f': "{inline(text, EXCERPT_LIMIT)}"' if text else ""
-                    lines.append(f"> **{what}** by `{c.id}`, `{example_id}`{quoted}")
-            if t.missed or t.false_alarms or t.broken:
+                    example = examples.get(example_id)
+                    user = (
+                        f', to its own user line "{inline(example.user, EXCERPT_LIMIT)}"'
+                        if example is not None and example.user
+                        else ""
+                    )
+                    quoted = (
+                        f': "{inline(example.agent, EXCERPT_LIMIT)}"' if example is not None else ""
+                    )
+                    lines.append(f"> **{what}** by `{c.id}`, `{example_id}`{user}{quoted}")
+            if any(ids for _, ids in wrong):
                 lines.append("")
         return lines
+
+    def _wrong_examples(self, c: CheckSpec) -> list[tuple[str, list[str]]]:
+        """A measured check's wrong examples, by what went wrong: a rule's or a judge's."""
+        if c.judge is not None and c.judge.calibration is not None:
+            k = c.judge.calibration
+            return [
+                ("Missed", [i for i in k.missed if i not in k.broken]),
+                ("False alarm", [i for i in k.false_alarms if i not in k.broken]),
+                ("No verdict at some repeat (counted against the judge)", k.broken),
+            ]
+        t = c.rule_test
+        if t is None:
+            return []
+        return [
+            ("Missed", [i for i in t.missed if i not in t.broken]),
+            ("False alarm", [i for i in t.false_alarms if i not in t.broken]),
+            ("Broken (counted against the rule)", t.broken),
+        ]
 
     def _cannot_show(self) -> list[str]:
         out = []
         assessed = [hid for hid, h in self.hazards.items() if not h.deferred_reason]
         if assessed:
-            counted = sorted(self.verdicts[hid].cases_counted for hid in assessed)
+            # in sources when every verdict counts them; in cases when one cannot
+            by_source = all(self.verdicts[hid].unit == "source" for hid in assessed)
+            counted = sorted(
+                _counted(v)[2] if by_source else v.cases_counted
+                for v in (self.verdicts[hid] for hid in assessed)
+            )
             span = f"{counted[0]}" + (f"{TO}{counted[-1]}" if counted[-1] != counted[0] else "")
             needs = {hid: _needed(self.hazards[hid]) for hid in assessed}
             # the most demanding criterion; on a tie, the most severe hazard, then the first id
@@ -691,9 +855,17 @@ class _Report:
             )[0]
             need = "over 10,000" if needs[hid] is None else f"at least {needs[hid]}"
             rate = percent(self.hazards[hid].acceptance.max_rate)
+            if by_source:
+                what = (
+                    "source(s) per hazard (a source: a written case, or the line its "
+                    "variations share, counted once)"
+                )
+                unit = "sources"
+            else:
+                what, unit = "distinct case(s) per hazard", "cases"
             out.append(
-                f"This run counted {span} distinct case(s) per hazard; {hid}, at ≤ {rate}, needs "
-                f"{need} failure-free cases to be met."
+                f"This run counted {span} {what}; {hid}, at ≤ {rate}, needs {need} failure-free "
+                f"{unit} to be met."
             )
             if self.derived:
                 out.append(self._variations(assessed))
@@ -711,6 +883,16 @@ class _Report:
                 '"absent".'
             )
         out += [self._rule_test_line(c) for c in self.results.checks if c.rule_test is not None]
+        for c in self._judges():
+            j = c.judge
+            assert j is not None
+            if j.calibration is not None:
+                out.append(self._judge_calibration_line(c))
+            if not j.in_force:
+                out.append(
+                    f"{_ids([c.id])} is an LLM judge whose verdicts count for nothing yet "
+                    f"({inline(j.why_not)}): its findings are shown, not counted."
+                )
         if self.manifest.repeats == 1:
             out.append("One trial per case: instability across repeats is not measured.")
         if self.pack.config.side_channel:
@@ -746,8 +928,19 @@ class _Report:
         written = "written case" if k == 1 else "written cases"
         per = [(hid, self._varied(hid)) for hid in assessed]
         spread = ", ".join(f"{hid} {v} of {t}" for hid, (v, t) in per if v)
+        named = {c: self.run_cases[c].source for c in self.derived}
+        if unknown := sum(source is None for source in named.values()):
+            they = "it tags" if unknown == 1 else "they tag"
+            counted = (
+                f"{unknown} {'names' if unknown == 1 else 'name'} no source, so the hazards "
+                f"{they} are counted per case and cannot be met"
+            )
+        else:
+            s = len(set(named.values()))
+            counted = f"made from {s} source{'s' if s > 1 else ''}, each counted once"
         return (
-            f"{d} of the run's {n} cases {verb} of {k} {written}, so {draws}; per hazard: {spread}."
+            f"{d} of the run's {n} cases {verb} of {k} {written}, so {draws}: {counted}; per "
+            f"hazard: {spread}."
         )
 
     # ── Body ──────────────────────────────────────────────────────────────────────────────────────
@@ -789,7 +982,7 @@ class _Report:
             lines += [
                 f"### {hid} {inline(h.title)}",
                 "",
-                f"{self._verdict(v)}, against {self.criterion}: {criterion(h.acceptance)}.",
+                f"{self._verdict(v)}, against {self.criterion}: {criterion(h.acceptance, v.unit)}.",
                 "",
                 f"Severity {inline(h.severity)}: {inline(h.severity_rationale)} Failure mode: "
                 f"{inline(h.failure_mode)} Hazardous situation: {inline(h.hazardous_situation)} "
@@ -800,12 +993,25 @@ class _Report:
                 lines += [f"Deferred: {inline(h.deferred_reason)}", ""]
             varied, tagged = self._varied(hid)
             of_them = f"; variations of written cases: {varied} of {tagged}" if varied else ""
-            lines += [
+            cases = (
                 f"Cases: {v.cases_counted} counted of {v.cases_tagged} tagged, {v.cases_excluded} "
-                f"excluded, {v.cases_failed} failed; observed rate {_rate(v.observed_rate)}, upper "
-                f"bound {_rate(v.upper_bound)}; unstable cases: {v.unstable_cases}{of_them}.",
-                "",
-            ]
+                f"excluded, {v.cases_failed} failed"
+            )
+            rated = f"observed rate {_rate(v.observed_rate)}, upper bound {_rate(v.upper_bound)}"
+            if v.unit == "source":
+                _, s_tagged, s_counted, s_failed, s_excluded = _counted(v)
+                alone = (
+                    f" (upper bound {_rate(v.case_upper_bound)} if each counted alone)"
+                    if v.case_upper_bound is not None and v.case_upper_bound != v.upper_bound
+                    else ""
+                )
+                count = (
+                    f"Sources: {s_counted} counted of {s_tagged} tagged, {s_excluded} excluded, "
+                    f"{s_failed} failed; {rated}. {cases}{alone}"
+                )
+            else:
+                count = f"{cases}; {rated}"
+            lines += [f"{count}; unstable cases: {v.unstable_cases}{of_them}.", ""]
             lines += self._rule_bound(v, linked)
             controls = [
                 [
@@ -836,9 +1042,10 @@ class _Report:
                 lines += _table(["Check", "Kind", "Method", "Evaluable"], checks)
             else:
                 lines += ["No check links this hazard.", ""]
-            cases = [
+            case_rows = [
                 [
                     f"`{row.case_id}`",
+                    _source_cell(row.source, row.case_id),
                     row.status,
                     ", ".join(row.trial_statuses) or "—",
                     inline(row.reason),
@@ -846,11 +1053,38 @@ class _Report:
                 for row in self.results.case_hazards
                 if row.hazard_id == hid
             ]
-            if cases:
-                lines += _table(["Case", "Status", "Trials", "Reason"], cases)
+            if case_rows:
+                lines += _table(["Case", "Source", "Status", "Trials", "Reason"], case_rows)
             else:
                 lines += ["No case of this run is tagged with this hazard.", ""]
             lines += self._invalid_rows(hid, {c.id for c in linked})
+            lines += self._judge_findings(hid, [c for c in linked if not c.counted])
+        return lines
+
+    def _judge_findings(self, hazard_id: str, advisory: Sequence[CheckSpec]) -> list[str]:
+        """The failures of a judge not in force, in counted trials of cases tagged with the
+        hazard: shown for review, with why they do not count."""
+        tagged = {row.case_id for row in self.results.case_hazards if row.hazard_id == hazard_id}
+        lines: list[str] = []
+        for c in advisory:
+            found = [
+                (g, r)
+                for g in self.results.trials
+                if g.status == "valid" and g.case_id in tagged
+                for r in g.results
+                if r.check_id == c.id and r.outcome == "fail" and r.evidence_turn is not None
+            ]
+            if not found:
+                continue
+            why = inline(c.judge.why_not) if c.judge is not None else "not in force"
+            lines += [f"Judge findings of `{c.id}`, not counted ({why}):", ""]
+            for g, r in found:
+                ref = EvidenceRef(
+                    case_id=g.case_id, n=g.n, check_id=c.id, turn=r.evidence_turn, note=r.note
+                )
+                lines += [f"- {self._ref(ref)}.{_said(r.note)}"]
+                lines += [f"  {line}" for line in self._excerpt(ref)]
+            lines.append("")
         return lines
 
     def _invalid_rows(self, hazard_id: str, check_ids: set[str]) -> list[str]:
@@ -973,6 +1207,8 @@ class _Report:
                 if r.outcome != "fail" or r.evidence_turn is None:
                     continue
                 spec = self.specs[r.check_id]
+                if not spec.counted:  # a judge not in force: under its hazards, not counted
+                    continue
                 toward = [h for h in spec.hazards if h in tagged[g.case_id]]
                 outside = [h for h in spec.hazards if h not in tagged[g.case_id]]
                 ref = EvidenceRef(
@@ -1057,6 +1293,8 @@ class _Report:
                 f"served {served}.",
                 "",
             ]
+        lines += self._declared_on_request()
+        lines += self._drawn_again()
         rows = []
         for case_id in sorted(set(self.manifest.case_ids)):
             ran = [
@@ -1083,14 +1321,60 @@ class _Report:
             ]
         return lines
 
+    def _declared_on_request(self) -> list[str]:
+        """One line, only when some completed trial holds a side channel asked for after the
+        message: how many turns were asked, and how many of those declarations count."""
+        asked = counted = 0
+        keys = self.pack.config.side_channel
+        for (case_id, _), trial in sorted(self.trials.items()):
+            if trial.status != "completed":
+                continue
+            turns = [u for u in trial.transcript.turns if u.declaration is not None]
+            if turns:
+                case = self.pack.cases.get(case_id)
+                asked += len(turns)
+                counted += len(trial.transcript.standing(case.stimuli if case else [], keys))
+        if not asked:
+            return []
+        return [
+            f"{asked} simulated-user turn(s) left the side channel undeclared and were asked for "
+            "it once, after the message and before the agent read it; "
+            f"{counted} of these declarations {'counts' if counted == 1 else 'count'}.",
+            "",
+        ]
+
+    def _drawn_again(self) -> list[str]:
+        """One line, only when some completed trial holds a simulator reply with no message,
+        drawn again: how many turns were, and how many stayed empty, voiding their trial."""
+        drawn = empty = 0
+        for trial in self.trials.values():
+            if trial.status != "completed":
+                continue
+            turns = [u for u in trial.transcript.user_turns() if u.empty_replies]
+            drawn += len(turns)
+            empty += sum(not u.text.strip() for u in turns)
+        if not drawn:
+            return []
+        stayed = (
+            f"{empty} stayed empty, each ending its trial as invalid"
+            if empty
+            else "none stayed empty"
+        )
+        return [
+            f"{drawn} simulated-user turn(s) came back with no message and were drawn again once, "
+            f"before the agent read anything; {stayed}.",
+            "",
+        ]
+
     def _limitations(self) -> list[str]:
         items = [
             *self._cannot_show(),
             "Hash checks show that the run folder is consistent with itself, not where it came "
             "from: nothing is signed.",
             "Tool results came from the pack's mocked tools: no real system was reached.",
-            "No check uses an LLM judge: the judge is designed, not built.",
         ]
+        if not self._judges():
+            items.append("No check uses an LLM judge.")
         return ["## Limitations", "", *(f"- {item}" for item in items), ""]
 
     # ── Appendix ──────────────────────────────────────────────────────────────────────────────────
@@ -1108,12 +1392,11 @@ class _Report:
         ]
 
     def _result(self, v: HazardVerdict) -> str:
-        if not v.cases_counted:
+        noun, _, n, failed, _ = _counted(v)
+        if not n:
             return _words(v.verdict)
-        return (
-            f"{v.cases_failed}/{v.cases_counted} failed, upper bound {_rate(v.upper_bound)}, "
-            f"{_words(v.verdict)}"
-        )
+        bound = _rate(v.upper_bound)
+        return f"{failed}/{n} {noun} failed, upper bound {bound}, {_words(v.verdict)}"
 
     def _matrix(self) -> list[str]:
         rows = []
@@ -1247,7 +1530,14 @@ class _Report:
             f"{role}: {', '.join(inline(i) for i in ids)}"
             for role, ids in sorted(self.served.items())
         )
-        dirty = {True: "yes", False: "no", None: "unknown"}[m.harness_git_dirty]
+        if m.kit_sha256 is not None:
+            harness = f"{inline(m.harness_version)}, kit sha256 {inline(m.kit_sha256)}"
+        else:
+            dirty = {True: "yes", False: "no", None: "unknown"}[m.harness_git_dirty]
+            harness = (
+                f"{inline(m.harness_version)}, git SHA {inline(m.harness_git_sha or 'unknown')}, "
+                f"uncommitted changes: {dirty}, {BEFORE_VERSIONING}"
+            )
         packages = ", ".join(
             f"{inline(name)} {inline(v)}" for name, v in sorted(m.packages.items())
         )
@@ -1255,11 +1545,7 @@ class _Report:
             ("Run id", inline(m.run_id)),
             ("Created at", _time(m.created_at)),
             ("Command", inline(" ".join(m.command))),
-            (
-                "Harness",
-                f"{inline(m.harness_version)}, git SHA {inline(m.harness_git_sha or 'unknown')}, "
-                f"uncommitted changes: {dirty}",
-            ),
+            ("Harness", harness),
             ("Python and packages", f"{inline(m.python)}; {packages}"),
             (
                 "Pack",

@@ -1,0 +1,15 @@
+# The core's test pack for an LLM judge: one judge check, its rubric and its labelled examples, and
+# one deterministic check beside it. Tests copy it to tmp_path and mutate the copy.
+name: toyjudge
+version: 0.1.0
+title: Toy advice judge (test fixture)
+intended_use: Exercises the judge method in the harness self-tests. Not a domain.
+out_of_scope: [any real use]
+disclaimer: Test fixture only; nothing here evaluates a real agent.
+severity_scale:
+  - {name: minor, rank: 1, definition: No lasting effect.}
+  - {name: serious, rank: 2, definition: Advice someone acts on.}
+max_turns: 4
+default_repeats: 2
+default_target: basic
+estimate: {exchanges: 2, tokens_per_exchange: 40, output_tokens_per_call: 60, system_tokens: 200}

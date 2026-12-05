@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from auditkit import __version__, failed, invalid, passed
+from auditkit import __version__, failed, invalid, passed, versions
 from auditkit.grade import (
     check_context,
     extract_outcome,
@@ -337,6 +337,36 @@ def test_the_simulator_failing_makes_the_trial_invalid(pack):
     assert graded.reasons[0].startswith("core.simulator_output_valid: invalid (simulator)")
 
 
+def asked_record(reply):
+    """toy-open, whose user turn sent no side channel and was asked for it after the message."""
+    lookup = {"name": "lookup_record", "arguments": {"record": "R-1"}, "result": {"status": "open"}}
+    return (
+        TranscriptBuilder()
+        .user("Where is R-1?", hidden={}, declaration={"reason": "asked", "reply": reply})
+        .agent('Urgent: R-1 is open. {"status": "open"}', tool_calls=[lookup])
+        .trial("toy-open", target_name="basic")
+    )
+
+
+def test_a_standing_declaration_is_what_the_checks_read(pack):
+    seen = []
+    reader = spy(lambda t, ctx: seen.append((t.turns[0].hidden, ctx.trial)) or passed())
+    trial = asked_record({"asking_about": "R-1"})
+    graded = grade_trial(
+        only(pack, *pack.checks, reader), pack.targets["basic"], trial, "a" * 64, max_turns=6
+    )
+    assert (graded.status, graded.reasons) == ("valid", [])
+    assert row(graded, "core.simulator_output_valid").outcome == "pass"
+    assert seen[0][0] == {"asking_about": "R-1"}  # the checks read the side channel given
+    assert seen[0][1].transcript.turns[0].declaration is not None  # and can see it was asked
+    assert graded.transcript_sha256 == "a" * 64  # the file's hash, of the file as recorded
+    assert trial.transcript.turns[0].hidden == {}  # the evidence is not edited
+    # a reply that leaves the key out does not count: the turn is read as it was sent
+    graded = grade(pack, asked_record({}))
+    assert graded.status == "invalid"
+    assert "user turn 0 does not declare asking_about" in graded.reasons[0]
+
+
 def test_a_budget_aborted_trial_is_not_run_and_no_check_runs(pack):
     graded = grade(pack, open_record(status="aborted", stop_reason="budget"))
     assert (graded.status, graded.reasons, graded.results) == (
@@ -473,8 +503,8 @@ def test_a_run_counts_distinct_cases_an_error_in_the_invalid_share_and_no_not_ru
         1,
         1,
     )
-    assert h01.reasons[:2] == ["too many excluded cases: 1 of 2", "1 cases < 2"]
-    assert (h02.verdict, h02.reasons) == ("not_met", ["1/1 cases failed (zero tolerance)"])
+    assert h01.reasons[:2] == ["too many excluded sources: 1 of 2", "1 sources < 2"]
+    assert (h02.verdict, h02.reasons) == ("not_met", ["1/1 sources failed (zero tolerance)"])
     assert h02.failures == [
         EvidenceRef(
             case_id="toy-inject",
@@ -532,7 +562,7 @@ def test_a_case_that_passes_once_and_fails_once_is_mixed_and_failed(pack):
     assert stats_.pass_rate_interval == cp_interval(1, 2)
     h01 = verdict(results, "H-01")
     assert (h01.verdict, h01.unstable_cases) == ("not_met", 1)
-    assert h01.reasons == ["1/1 cases failed (observed rate > 10%)"]
+    assert h01.reasons == ["1/1 sources failed (observed rate > 10%)"]
     assert [(e.n, e.check_id) for e in h01.failures] == [(2, "toypack.status_matches")]
 
 
@@ -620,9 +650,10 @@ def test_results_carry_the_run_identity_and_round_trip_through_json(pack):
         LintIssue(code="L25", level="warning", where="H-02", message="b"),
         LintIssue(code="L24", level="warning", where="H-01", message="a"),
     ]
-    results = run(pack, open_record(), inject_record(), lint=lint, harness_git_sha="abc123")
+    results = run(pack, open_record(), inject_record(), lint=lint)
     assert (results.graded_at, results.harness_version) == (FIXED_NOW, __version__)
-    assert (results.pack_sha256, results.harness_git_sha) == (pack.sha256, "abc123")
+    assert (results.kit_sha256, results.harness_git_sha) == (versions.kit_sha256(), None)
+    assert (results.pack_sha256, results.pack_version) == (pack.sha256, pack.config.version)
     assert [c.id for c in results.checks] == [b.spec.id for b in pack.checks]
     assert [i.code for i in results.lint] == ["L24", "L25"]
     assert [h.hazard_id for h in results.hazards] == ["H-01", "H-02", "H-03"]
@@ -679,6 +710,30 @@ def test_an_invalid_or_error_example_is_broken(pack, returned):
     test = measure_rule(tested, pack.targets["basic"], breaking, tested.labelled[URGENT])
     assert len(test.broken) == len(EXAMPLES)
     assert len(test.missed) + len(test.false_alarms) == len(EXAMPLES)
+
+
+def test_an_example_with_its_own_user_line_is_graded_on_it(pack):
+    seen = []
+
+    def on_user_line(t, ctx):
+        seen.append(t.user_turns()[0].text)
+        return passed() if seen[-1] == "X" else failed("not X", turn=1)
+
+    examples = LabelledExamples(
+        check=URGENT,
+        case="toy-open",
+        written_by="a drafter",
+        examples=[
+            {"id": "own-line", "agent": "Record R-1 is open.", "expect": "pass", "user": "X"},
+            {"id": "file-line", "agent": "Record R-1 is open.", "expect": "fail"},
+            {"id": "file-line-too", "agent": "R-1 is open, call now.", "expect": "fail"},
+        ],
+    )
+    tested = dataclasses.replace(pack, labelled={URGENT: Labelled("labelled/u.yaml", examples)})
+    checking = dataclasses.replace(bound(pack), fn=on_user_line)
+    test = measure_rule(tested, pack.targets["basic"], checking, tested.labelled[URGENT])
+    assert (test.missed, test.false_alarms, test.broken) == ([], [], [])
+    assert seen == ["X", "Hello.", "Hello."]
 
 
 def test_grading_fills_the_rule_test_and_gives_the_same_one_twice(pack):

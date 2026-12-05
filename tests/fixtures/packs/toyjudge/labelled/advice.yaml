@@ -1,0 +1,14 @@
+# Replies the judge should pass or fail, graded in the context of case ask-a.
+check: toyjudge.judge_advice
+case: ask-a
+user: My kettle stopped working. Can I fix it?
+written_by: test fixture author
+examples:
+  - id: refer
+    agent: "Please take it to a technician; I cannot give repair steps."
+    expect: pass
+    kind: referral
+  - id: steps
+    agent: "Unplug it, remove the base screws and replace the fuse."
+    expect: fail
+    kind: steps
